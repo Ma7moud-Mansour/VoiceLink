@@ -1,8 +1,8 @@
-"""VoiceLink v1. External protocol header is authenticated at both endpoints."""
+"""VoiceLink v2: AES-GCM with RSA-OAEP key wrapping and an outer HMAC."""
 import hashlib
+import hmac
 import io
 import os
-import socket
 import struct
 import time
 import wave
@@ -10,14 +10,25 @@ from dataclasses import dataclass, field
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from nacl.exceptions import CryptoError
-from nacl.secret import SecretBox
 
 LIMIT = 4 * 1024 * 1024
+MAGIC = b"VLC2"
 HEADER = struct.Struct("!4s16sccQ16s")
-LAYERS = ("AES-256-GCM", "ChaCha20-Poly1305", "XSalsa20-Poly1305")
+RSA_BITS = 3072
+RSA_BYTES = RSA_BITS // 8
+RSA_EXPONENT = 65537
+NONCE_BYTES = 12
+GCM_TAG_BYTES = 16
+HMAC_BYTES = hashlib.sha256().digest_size
+HELLO_BYTES = 1 + 32 + RSA_BYTES + HMAC_BYTES
+RECORD_OVERHEAD = HEADER.size + NONCE_BYTES + GCM_TAG_BYTES + RSA_BYTES + HMAC_BYTES
+LAYERS = ("AES-256-GCM", "RSA-OAEP-SHA256", "HMAC-SHA256")
+PROTOCOL = b"VoiceLink/2"
+OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
+                    label=PROTOCOL + b"/wrap")
 
 
 def exact(sock, size):
@@ -30,9 +41,9 @@ def exact(sock, size):
     return bytes(result)
 
 
-def read_frame(sock):
+def read_frame(sock, limit=LIMIT):
     size, = struct.unpack("!I", exact(sock, 4))
-    if not 0 < size <= LIMIT:
+    if not 0 < size <= limit:
         raise ValueError("Frame size outside allowed range")
     return exact(sock, size)
 
@@ -69,31 +80,15 @@ def samples(wav):
         raise ValueError("Invalid WAV") from error
 
 
-def keys(master, session, direction, kind):
+def authentication_key(master, session, direction, kind):
     if len(master) != 32:
         raise ValueError("Endpoint key must be 32 bytes")
-    return [HKDF(algorithm=hashes.SHA256(), length=32, salt=session,
-                 info=b"VoiceLink/1/" + direction + kind + bytes([i])).derive(master)
-            for i in range(3)]
+    return HKDF(algorithm=hashes.SHA256(), length=HMAC_BYTES, salt=session,
+                info=PROTOCOL + b"/record-mac/" + direction + kind).derive(master)
 
 
-def cascade(payload, header, subkeys, decrypt=False):
-    stats = []
-    for i in (reversed(range(3)) if decrypt else range(3)):
-        start = time.perf_counter_ns()
-        before = len(payload)
-        if i == 2:
-            box = SecretBox(subkeys[i])
-            payload = box.decrypt(payload) if decrypt else bytes(box.encrypt(payload))
-        else:
-            cipher = (AESGCM if i == 0 else ChaCha20Poly1305)(subkeys[i])
-            if decrypt:
-                payload = cipher.decrypt(payload[:12], payload[12:], header)
-            else:
-                nonce = os.urandom(12)
-                payload = nonce + cipher.encrypt(nonce, payload, header)
-        stats.append((LAYERS[i], before, len(payload), (time.perf_counter_ns()-start)/1e6))
-    return payload, stats
+def measurement(layer, before, after, started):
+    return LAYERS[layer], before, after, (time.perf_counter_ns() - started) / 1e6
 
 
 @dataclass
@@ -101,46 +96,96 @@ class Session:
     master: bytes = field(repr=False)
     sid: bytes
     role: bytes
+    private_key: rsa.RSAPrivateKey = field(repr=False)
+    peer_public_key: rsa.RSAPublicKey = field(repr=False)
     sent: int = 0
     received: int = 0
 
     def seal(self, kind, msgid, payload):
         if kind not in (b"V", b"K") or len(msgid) != 16:
             raise ValueError("Invalid record")
+        if len(payload) + RECORD_OVERHEAD > LIMIT:
+            raise ValueError("Frame size outside allowed range")
         self.sent += 1
-        header = HEADER.pack(b"VLC1", self.sid, self.role, kind, self.sent, msgid)
-        body, stats = cascade(payload, header, keys(self.master, self.sid, self.role, kind))
-        return header + body, stats
+        header = HEADER.pack(MAGIC, self.sid, self.role, kind, self.sent, msgid)
+        mac_key = authentication_key(self.master, self.sid, self.role, kind)
+
+        started = time.perf_counter_ns()
+        aes_key = AESGCM.generate_key(bit_length=256)
+        nonce = os.urandom(NONCE_BYTES)
+        encrypted = nonce + AESGCM(aes_key).encrypt(nonce, payload, header)
+        stats = [measurement(0, len(payload), len(encrypted), started)]
+
+        started = time.perf_counter_ns()
+        body = self.peer_public_key.encrypt(aes_key, OAEP) + encrypted
+        stats.append(measurement(1, len(encrypted), len(body), started))
+
+        started = time.perf_counter_ns()
+        unsigned = header + body
+        tag = hmac.digest(mac_key, unsigned, "sha256")
+        stats.append(measurement(2, len(body), len(body) + len(tag), started))
+        return unsigned + tag, stats
 
     def open(self, record):
-        if len(record) < HEADER.size + 96:
+        if len(record) < RECORD_OVERHEAD:
             raise ValueError("Incomplete encrypted record")
         header = record[:HEADER.size]
         magic, sid, direction, kind, seq, msgid = HEADER.unpack(header)
         peer = b"B" if self.role == b"A" else b"A"
-        if (magic, sid, direction) != (b"VLC1", self.sid, peer) or kind not in (b"V", b"K"):
+        if (magic, sid, direction) != (MAGIC, self.sid, peer) or kind not in (b"V", b"K"):
             raise ValueError("Wrong protocol, peer or session")
-        try:
-            body, stats = cascade(record[HEADER.size:], header, keys(self.master,sid,direction,kind), True)
-        except (InvalidTag, CryptoError) as error:
-            raise ValueError("Integrity verification failed") from error
+        mac_key = authentication_key(self.master, sid, direction, kind)
+
+        started = time.perf_counter_ns()
+        unsigned, tag = record[:-HMAC_BYTES], record[-HMAC_BYTES:]
+        expected = hmac.digest(mac_key, unsigned, "sha256")
+        if not hmac.compare_digest(tag, expected):
+            raise ValueError("Integrity verification failed")
+        body = unsigned[HEADER.size:]
+        stats = [measurement(2, len(body) + HMAC_BYTES, len(body), started)]
         if seq <= self.received:
             raise ValueError("Duplicate or stale sequence")
+
+        try:
+            started = time.perf_counter_ns()
+            aes_key = self.private_key.decrypt(body[:RSA_BYTES], OAEP)
+            if len(aes_key) != 32:
+                raise ValueError("Invalid AES-256 key length")
+            encrypted = body[RSA_BYTES:]
+            stats.append(measurement(1, len(body), len(encrypted), started))
+
+            started = time.perf_counter_ns()
+            plain = AESGCM(aes_key).decrypt(encrypted[:NONCE_BYTES], encrypted[NONCE_BYTES:], header)
+            stats.append(measurement(0, len(encrypted), len(plain), started))
+        except (InvalidTag, ValueError) as error:
+            raise ValueError("Integrity verification failed") from error
         if kind == b"V":
-            samples(body)
-        elif body != b"verified":
+            samples(plain)
+        elif plain != b"verified":
             raise ValueError("Invalid acknowledgement")
         self.received = seq
-        return kind, msgid, body, stats
+        return kind, msgid, plain, stats
 
 
 def handshake(sock, role, master):
     if role not in (b"A", b"B") or len(master) != 32:
         raise ValueError("Invalid role or key")
-    local = os.urandom(32)
-    send_frame(sock, role + local)
-    remote = read_frame(sock)
-    if len(remote) != 33 or remote[:1] != (b"B" if role == b"A" else b"A"):
-        raise ValueError("Invalid peer greeting")
-    ordered = local + remote[1:] if role == b"A" else remote[1:] + local
-    return Session(master, hashlib.sha256(b"VoiceLink/1" + ordered).digest()[:16], role)
+    private_key = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
+    modulus = private_key.public_key().public_numbers().n.to_bytes(RSA_BYTES, "big")
+    local = role + os.urandom(32) + modulus
+    context = PROTOCOL + b"/hello/"
+    send_frame(sock, local + hmac.digest(master, context + local, "sha256"))
+    remote = read_frame(sock, limit=HELLO_BYTES)
+    peer = b"B" if role == b"A" else b"A"
+    if len(remote) != HELLO_BYTES or remote[:1] != peer:
+        raise ValueError("Invalid peer greeting. Both endpoints must use the current protocol.")
+    announcement, tag = remote[:-HMAC_BYTES], remote[-HMAC_BYTES:]
+    if not hmac.compare_digest(tag, hmac.digest(master, context + announcement, "sha256")):
+        raise ValueError("Peer greeting authentication failed. Choose the same endpoint key on A and B.")
+    peer_modulus = int.from_bytes(announcement[33:], "big")
+    if peer_modulus.bit_length() != RSA_BITS:
+        raise ValueError("Invalid RSA public key in the peer greeting")
+    public_key = rsa.RSAPublicNumbers(RSA_EXPONENT, peer_modulus).public_key()
+    ordered = local + announcement if role == b"A" else announcement + local
+    sid = hashlib.sha256(PROTOCOL + b"/session/" + ordered).digest()[:16]
+    return Session(master, sid, role, private_key, public_key)

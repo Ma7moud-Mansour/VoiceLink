@@ -1,28 +1,39 @@
 # VoiceLink
-A two-way encrypted voice-note desktop application for CS401. Run two endpoint windows and one explicitly selected, keyless TCP relay. The interface supports recording, WAV preview/import, bidirectional messages, verified acknowledgements, a message timing view and CSV export.
+A native desktop app for encrypted voice notes in CS401. **Voice studio** records and exchanges notes, **Relay monitor** runs the keyless TCP relay, and **Local lab** rehearses the protocol with synthetic audio.
 
-## Run on three Windows laptops
-Install Python 3.12 with Tcl/Tk. Download or clone this repository on each laptop. In PowerShell, from its directory:
+## Install and start
+
+Use 64-bit Python 3.12. From the project directory in PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-Connect A, B and M to the same LAN. On M, identify its Wi-Fi IPv4 address using ipconfig. Launch the relay with that address. Example:
+Launch with `./.venv/Scripts/python.exe voicelink.py`.
+
+Open **Local lab → Run rehearsal** to demonstrate the protocol on this computer. Two distinct 60-second WAVs cross a real loopback relay. The app shows M's four forwarded frames, both SHA-256 matches, the verified ACKs and what happens when a separate local receiver uses a wrong key. **Export evidence** saves all three role logs, the merged timeline and a summary in one ZIP. **Load sample in studio** opens a synthetic note for preview or an endpoint exchange.
+
+Press **F11** for fullscreen, **Ctrl+1/2/3** to switch views, and **Ctrl+R**, **Ctrl+O** or **Ctrl+Enter** in the studio to record, import or send.
+
+## Run on three Windows laptops
+
+Install the current VoiceLink v2 build on A, B and M, then connect them to the same LAN. On M, find its Wi-Fi IPv4 address with `ipconfig`. In **Relay monitor**, enter that address and select **Start relay**. The terminal remains an option:
 
 ```powershell
 .\.venv\Scripts\python relay.py --host 192.168.1.30 --port 4180
 ```
 
-On A, generate the endpoint key once. Copy the file directly to B via a trusted separate channel. Keep copies only on the endpoints. Generating independent keys on both laptops will cause verification failures.
+On A, choose **Connect endpoint → Create key…** or generate the key once from the terminal. Copy it directly to B via a trusted separate channel and keep it on the endpoints.
 
 ```powershell
 .\.venv\Scripts\python voicelink.py --new-key endpoint.key
 .\.venv\Scripts\python voicelink.py
 ```
 
-On B run the last command. Choose roles A and B, enter M's LAN address and the same port, click **Connect with key** and select the shared key. Connect both within 30 seconds. Record up to a minute or import a mono 16 kHz 16-bit PCM WAV. Preview and send, then reply from B. Select a verified note to play it or inspect **Voice Journey**. A green delivery outcome is backed by a peer-verified acknowledgement. If a connection drops, reconnect both endpoints. The default relay binds to loopback for single-computer testing.
+On A and B, open **Connect endpoint**, choose the corresponding role, enter M's LAN address and port, and select the shared 32-byte key file. The endpoints create their own temporary RSA keys for this connection. Connect both within 30 seconds. Once each endpoint has authenticated the other's RSA public key, the studio shows **Awaiting verified record**. The first verified record changes it to **Peer authenticated**.
+
+Record up to a minute or open a mono 16 kHz 16-bit PCM WAV. **Send note** encrypts the draft. Select a conversation row to inspect the measured layer timings, byte counts, digest and receipt in **Voice Journey**. **Delivered** means the sender verified the receiver's acknowledgement of the audio bytes. For acceptance, play the note on the other laptop and record the observation. Reconnect both endpoints after a disconnection.
 
 ## Reproduce the checks
 Run the following with the project Python interpreter:
@@ -32,12 +43,27 @@ python -m unittest -v
 python benchmark.py
 ```
 
-The TCP integration test opens a real listener, runs the keyless relay and exercises both directions with generated 60-second audio. The benchmark writes 10 repetitions to cost_lens.csv. Each row gives measured input/output bytes and elapsed time. test_results.txt records the development-machine run.
+The integration tests exercise both 60-second directions through real TCP, the desktop relay monitor, the receiver's rejection state and evidence export. The benchmark writes ten repetitions and per-stage timings to `cost_lens.csv`. Per-stage timings exclude RSA key-pair generation, session MAC-key derivation and TCP transport. [Windows test results](test_results.txt)
 
 For the controlled negative demo, start a fresh relay and B, then run `python demo_fixture.py RELAY_IP endpoint.key` on A. Observe a playable control and a rejected entry on B. M handles only framed application data. This models the receiver's integrity decision. The course instructor must confirm that this demonstration satisfies the active-analysis criterion.
 
 ## Protocol
-A and B exchange fresh 32-byte random challenges. Their ordered concatenation and protocol label define a session ID. Per-session HKDF-SHA256 derives independent keys for direction, purpose and layer. Each voice record passes through AES-256-GCM, ChaCha20-Poly1305 and XSalsa20-Poly1305, using library-generated or OS-generated random nonces. The first two layers bind the fixed header as associated data. The complete inner envelopes are covered by the outer layers. Verified notes undergo WAV validation before acknowledgement. Replay state lives only in the current session. A disconnect creates a new session on reconnection. First authentication occurs on a protected record. The relay can see lengths and timing, and can disrupt delivery. This pre-shared-key design does not provide forward secrecy.
+
+1. **AES-256-GCM** encrypts the WAV or receipt with a fresh random key and a 12-byte nonce. The record header is associated data.
+2. **RSA-3072-OAEP with SHA-256** wraps the fresh AES key using the receiving endpoint's public key. The wrapped key travels with the ciphertext.
+3. **HMAC-SHA256** authenticates the header, wrapped key and encrypted body. The receiver verifies the HMAC first, checks the sequence, unwraps the AES key and verifies and decrypts the payload. It validates the WAV before acknowledging it.
+
+Each connection creates fresh RSA key pairs and 32-byte challenges. A domain-separated HMAC under the shared endpoint key authenticates each greeting, including its public RSA modulus and role. A hash of the ordered greetings defines the session ID. HKDF-SHA256 derives separate record HMAC keys by session, direction and record type. A and B keep their private keys in process memory. M forwards frames and can observe public greetings, record metadata and ciphertext. Availability and traffic-flow confidentiality are outside the design's guarantees. The project makes no formal forward-secrecy claim.
+
+The application record adds 490 B to the payload, including a 46 B header, a 384 B RSA key wrap, a 12 B AES nonce, a 16 B GCM tag and a 32 B HMAC. TCP application framing adds a further 4 B.
+
+## Voice Journey demo evidence
+
+1. Start M in **Relay monitor**, or use `python relay.py --host RELAY_IP --evidence M.csv` with a fresh filename for each run.
+2. Send and verify one note in each direction. From the studio's **Export → Endpoint journey CSV…** on A and B, save `A.csv` and `B.csv`. On M, use **Export relay CSV** to save `M.csv` if running the monitor. Export a relay capture before starting a new listener.
+3. Collect the three event CSVs in one directory and run `python evidence.py A.csv M.csv B.csv` from that directory, using the full path to `evidence.py` if needed. Open `voice_journey_summary.md` for counts and median sender ACK time. Open `voice_journey.csv` for individual events.
+
+The combined CSV associates events by session, message ID and original sender, then orders the stages by protocol. Relay rows contain frame metadata. Endpoint rows add WAV SHA-256 and sender ACK timing. Use the sender's elapsed time for latency because the three wall clocks may differ. The summary counts journeys with all five stages, matching audio digests and a verified ACK. Record playback and rejection outcomes in the physical acceptance sheet.
 
 ## Evidence
-See the rubric and physical acceptance sheet in ACCEPTANCE.md. The report and slide deck are discussion drafts. Replace outstanding fields with actual team and hardware evidence before submission. Measurements come from synthetic audio on Linux; hardware microphone and speaker behavior, the Windows GUI and physical LAN acceptance require a team run.
+See the [official rubric review and physical acceptance sheet](ACCEPTANCE.md) and the [current IEEE article](VoiceLink_Paper.docx). The existing PDF and slide deck are earlier drafts. Add confirmed author details and the physical results before exporting the submission copies.

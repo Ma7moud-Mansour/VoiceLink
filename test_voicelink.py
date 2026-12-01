@@ -2,12 +2,26 @@ import hashlib
 import math
 import os
 import socket
+import struct
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
-from voice_protocol import *
-from relay import serve_pair
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from evidence import STAGES, combine, event, write_csv
+from relay import accept_pair, serve_pair
+from voice_protocol import (
+    GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, LAYERS, LIMIT, NONCE_BYTES,
+    OAEP, RECORD_OVERHEAD, RSA_BITS, RSA_BYTES, RSA_EXPONENT, Session,
+    handshake, make_wav, read_frame, samples, send_frame,
+)
 
 
 def tone():
@@ -16,11 +30,16 @@ def tone():
 
 
 class ProtocolTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.private_a = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
+        cls.private_b = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
+
     def setUp(self):
         self.key=os.urandom(32)
         self.sid=os.urandom(16)
-        self.a=Session(self.key,self.sid,b"A")
-        self.b=Session(self.key,self.sid,b"B")
+        self.a = Session(self.key, self.sid, b"A", self.private_a, self.private_b.public_key())
+        self.b = Session(self.key, self.sid, b"B", self.private_b, self.private_a.public_key())
         self.mid=os.urandom(16)
         self.wav=make_wav(bytes(320))
         self.record=self.a.seal(b"V",self.mid,self.wav)[0]
@@ -29,35 +48,67 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.b.open(self.record)[2],self.wav)
 
     def test_independent_encryption(self):
-        other=Session(self.key,self.sid,b"A").seal(b"V",self.mid,self.wav)[0]
-        self.assertNotEqual(self.record[HEADER.size:],other[HEADER.size:])
+        other = replace(self.a, sent=0).seal(b"V", self.mid, self.wav)[0]
+        start, end = HEADER.size, HEADER.size + RSA_BYTES
+        key = self.private_b.decrypt(self.record[start:end], OAEP)
+        other_key = self.private_b.decrypt(other[start:end], OAEP)
+        self.assertEqual(len(key), 32)
+        self.assertNotEqual(key, other_key)
 
     def test_wrong_key(self):
         with self.assertRaisesRegex(ValueError,"Integrity"):
-            Session(os.urandom(32),self.sid,b"B").open(self.record)
+            replace(self.b, master=os.urandom(32)).open(self.record)
 
     def test_invalid_authentication(self):
-        with self.assertRaisesRegex(ValueError,"Integrity"):
-            self.b.open(self.record[:-1]+bytes([self.record[-1]^1]))
-        self.assertEqual(self.b.received,0)
+        private_key = Mock()
+        receiver = replace(self.b, private_key=private_key)
+        with self.assertRaisesRegex(ValueError, "Integrity"):
+            receiver.open(self.record[:-1] + bytes([self.record[-1] ^ 1]))
+        private_key.decrypt.assert_not_called()
+        self.assertEqual(receiver.received, 0)
 
-    def test_inner_layer_integrity(self):
-        subkeys=keys(self.key,self.sid,b"A",b"V")
-        header=self.record[:HEADER.size]
-        body=SecretBox(subkeys[2]).decrypt(self.record[HEADER.size:])
-        for i in (1,0):
-            with self.subTest(layer=i):
-                cipher=(AESGCM if i==0 else ChaCha20Poly1305)(subkeys[i])
-                altered=body[:-1]+bytes([body[-1]^1])
-                with self.assertRaises(InvalidTag): cipher.decrypt(altered[:12],altered[12:],header)
-                body=cipher.decrypt(body[:12],body[12:],header)
+    def test_rsa_requires_the_recipient_private_key(self):
+        receiver = replace(self.b, private_key=self.private_a)
+        with self.assertRaisesRegex(ValueError, "Integrity"):
+            receiver.open(self.record)
+        self.assertEqual(receiver.received, 0)
+
+    def test_aes_authenticates_the_record_header(self):
+        start, end = HEADER.size, HEADER.size + RSA_BYTES
+        header = self.record[:start]
+        key = self.private_b.decrypt(self.record[start:end], OAEP)
+        nonce, sealed = self.record[end:end + NONCE_BYTES], self.record[end + NONCE_BYTES:-HMAC_BYTES]
+        self.assertEqual(AESGCM(key).decrypt(nonce, sealed, header), self.wav)
+        with self.assertRaises(InvalidTag):
+            AESGCM(key).decrypt(nonce, sealed, header[:-1])
+
+    def test_layer_order_and_sizes(self):
+        record, protection = self.a.seal(b"V", self.mid, self.wav)
+        _, _, _, opening = self.b.open(record)
+        deltas = (NONCE_BYTES + GCM_TAG_BYTES, RSA_BYTES, HMAC_BYTES)
+        self.assertEqual(len(record), len(self.wav) + RECORD_OVERHEAD)
+        self.assertEqual([(name, after - before) for name, before, after, _ in protection],
+                         list(zip(LAYERS, deltas, strict=True)))
+        self.assertEqual([(name, before - after) for name, before, after, _ in opening],
+                         list(zip(reversed(LAYERS), reversed(deltas), strict=True)))
+
+    def test_handshake_rejects_mismatched_endpoint_keys(self):
+        left, right = socket.socketpair()
+        with left, right, ThreadPoolExecutor(2) as pool:
+            left.settimeout(5)
+            right.settimeout(5)
+            pending = pool.submit(handshake, left, b"A", self.key)
+            with self.assertRaisesRegex(ValueError, "greeting authentication failed"):
+                handshake(right, b"B", os.urandom(32))
+            with self.assertRaisesRegex(ValueError, "greeting authentication failed"):
+                pending.result(timeout=5)
 
     def test_replay(self):
         self.b.open(self.record)
         with self.assertRaisesRegex(ValueError,"Duplicate"): self.b.open(self.record)
 
     def test_invalid_session_and_direction(self):
-        for target in (self.a,Session(self.key,os.urandom(16),b"B")):
+        for target in (self.a, replace(self.b, sid=os.urandom(16))):
             with self.assertRaises(ValueError): target.open(self.record)
 
     def test_empty_and_truncated_wav(self):
@@ -79,7 +130,7 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaises(error): read_frame(reader)
 
     def test_unknown_version(self):
-        with self.assertRaises(ValueError): self.b.open(b"VLC2"+self.record[4:])
+        with self.assertRaises(ValueError): self.b.open(b"VLC1"+self.record[4:])
 
     def test_three_stage_tcp(self):
         wav=tone()
@@ -87,9 +138,7 @@ class ProtocolTests(unittest.TestCase):
         with socket.create_server(("127.0.0.1",0)) as listener:
             log=[]
             def relay():
-                left,_=listener.accept()
-                right,_=listener.accept()
-                serve_pair(left,right,log.append)
+                serve_pair(*accept_pair(listener), observe=log.append)
             worker=threading.Thread(target=relay,daemon=True)
             worker.start()
             with socket.create_connection(listener.getsockname(),timeout=5) as left, socket.create_connection(listener.getsockname(),timeout=5) as right, ThreadPoolExecutor(2) as pool:
@@ -110,7 +159,42 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"Integrity"): b.open(read_frame(right))
             worker.join(3)
             self.assertFalse(worker.is_alive())
-            self.assertGreaterEqual(len(log),7)
+            self.assertEqual(len(log), 5)
+
+    def test_relay_pairs_after_waiting_endpoint_disconnects(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(3) as pool:
+            address = listener.getsockname()
+            pair = pool.submit(accept_pair, listener, 2)
+            with socket.create_connection(address, timeout=2) as abandoned:
+                send_frame(abandoned, b"B" + os.urandom(HELLO_BYTES - 1))
+            with socket.create_connection(address, timeout=3) as right, \
+                    socket.create_connection(address, timeout=3) as left:
+                a = pool.submit(handshake, left, b"A", self.key)
+                b = pool.submit(handshake, right, b"B", self.key)
+                relay_a, relay_b = pair.result(timeout=3)
+                with relay_a, relay_b:
+                    self.assertEqual(relay_a.getpeername(), left.getsockname())
+                    self.assertEqual(relay_b.getpeername(), right.getsockname())
+                    self.assertEqual(a.result(timeout=3).sid, b.result(timeout=3).sid)
+
+    def test_evidence_counts_only_matching_complete_journeys(self):
+        digest = hashlib.sha256(self.wav).hexdigest()
+        rows = {"A": [], "M": [], "B": []}
+        for stage, observer in zip(STAGES, ("A", "M", "B", "M", "A"), strict=True):
+            rows[observer].append(event(self.sid, self.mid, "A", observer, stage,
+                                        frame_bytes=500, wav_sha256=digest, ack_ms=12))
+        rows["B"].append(event(self.sid, os.urandom(16), "B", "B", "voice sent"))
+        with TemporaryDirectory() as folder:
+            files = [Path(folder, f"{role}.csv") for role in rows]
+            for path, role in zip(files, rows, strict=True):
+                with path.open("w", newline="", encoding="utf-8") as output:
+                    write_csv(output, rows[role])
+            timeline, summary = Path(folder, "timeline.csv"), Path(folder, "summary.md")
+            combine(files, timeline, summary)
+            self.assertEqual(len(timeline.read_text(encoding="utf-8").splitlines()), 7)
+            report = summary.read_text(encoding="utf-8")
+            self.assertIn("A → M → B | 1 | 1 | 12.0 ms", report)
+            self.assertIn("B → M → A | 1 | 0 |", report)
 
 
 if __name__=="__main__":
