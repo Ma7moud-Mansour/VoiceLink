@@ -148,6 +148,11 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(window.lab.ack_metric.text(), "2 / 2")
         self.assertEqual(window.lab.control.text(), "Rejected")
         self.assertEqual(window.lab.frames.rowCount(), 4)
+        integrity = window.lab.result.relay_integrity
+        self.assertEqual(window.lab.relay_control.text(), "Rejected at B")
+        self.assertNotEqual(integrity.original_digest, integrity.forwarded_digest)
+        self.assertIn(integrity.original_digest[:16], window.lab.relay_control_digests.text())
+        self.assertIn(integrity.forwarded_digest[:16], window.lab.relay_control_digests.text())
         zip_path = self.export(window.lab._export, "rehearsal.zip")
         with zipfile.ZipFile(zip_path) as evidence:
             self.assertIsNone(evidence.testzip())
@@ -157,6 +162,9 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("| A → M → B | 1 | 1 |", summary)
             self.assertIn("| B → M → A | 1 | 1 |", summary)
             self.assertIn("Wrong-key control: Integrity verification failed", summary)
+            self.assertIn("M changed the ciphertext after receiving it from A", summary)
+            self.assertIn(integrity.original_digest, summary)
+            self.assertIn(integrity.forwarded_digest, summary)
 
     def test_unavailable_input_device_leaves_the_draft_intact(self):
         import sounddevice

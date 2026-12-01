@@ -366,7 +366,7 @@ class LocalLab(QWidget):
 
         visible = panel()
         observation = section(visible)
-        observation.addWidget(label("Relay frame log", "heading"))
+        observation.addWidget(label("Passive relay log", "heading"))
         self.relay_state = label("Actual forwarded frames appear here during the run.", "hint", True)
         observation.addWidget(self.relay_state)
         self.frames = FrameTable(compact=True)
@@ -376,11 +376,26 @@ class LocalLab(QWidget):
         integrity = panel()
         proof = section(integrity)
         title = QHBoxLayout()
-        title.addWidget(label("Wrong-key control", "heading"))
+        title.addWidget(label("Active MITM check", "heading"))
         title.addStretch()
-        self.control = badge("Pending")
-        title.addWidget(self.control)
+        self.relay_control = badge("Pending")
+        title.addWidget(self.relay_control)
         proof.addLayout(title)
+        self.relay_control_text = label(
+            "M changes a synthetic record on a private rehearsal link from A to B.", "muted", True
+        )
+        proof.addWidget(self.relay_control_text)
+        self.relay_control_digests = label("", "mono", True)
+        self.relay_control_digests.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.relay_control_digests.hide()
+        proof.addWidget(self.relay_control_digests)
+
+        wrong_key = QHBoxLayout()
+        wrong_key.addWidget(label("Wrong-key control", "subheading"))
+        wrong_key.addStretch()
+        self.control = badge("Pending")
+        wrong_key.addWidget(self.control)
+        proof.addLayout(wrong_key)
         self.control_text = label(
             "A separate local receiver checks a protected rehearsal record using a different key.", "muted", True
         )
@@ -411,6 +426,9 @@ class LocalLab(QWidget):
             set_badge(receipt, "Pending")
             label_.setText("Waiting for a protected note.")
             digest.hide()
+        set_badge(self.relay_control, "Pending")
+        self.relay_control_text.setText("M will receive and change a synthetic rehearsal record.")
+        self.relay_control_digests.hide()
         set_badge(self.control, "Pending")
         self.control_text.setText("Checking a protected rehearsal record with a different key.")
         self._info("Starting two endpoints and a keyless relay.")
@@ -462,7 +480,7 @@ class LocalLab(QWidget):
         self.run.setEnabled(True)
         self.run.setText("Run again")
         self.export.setEnabled(True)
-        self._info("Rehearsal complete. Both notes matched byte for byte and both receipts verified.")
+        self._info("Both deliveries verified. B rejected the synthetic record changed by M.")
         self.relay_state.setText(f"Captured {len(result.frames)} frames on {self.bound_to}.")
         self.route.set_route(status="good", bilateral=True)
         first = result.exchanges[0]
@@ -473,6 +491,19 @@ class LocalLab(QWidget):
             digest.setText(f"{exchange.digest[:32]}\n{exchange.digest[32:]}")
             digest.setToolTip(exchange.digest)
             digest.show()
+        integrity = result.relay_integrity
+        set_badge(self.relay_control, "Rejected at B", "good")
+        self.relay_control_text.setText(
+            "M changed the ciphertext. B rejected the HMAC and released no audio or acknowledgement."
+        )
+        self.relay_control_digests.setText(
+            f"A sent      {integrity.original_digest[:16]}…\n"
+            f"M forwarded {integrity.forwarded_digest[:16]}…"
+        )
+        self.relay_control_digests.setToolTip(
+            f"A sent: {integrity.original_digest}\nM forwarded: {integrity.forwarded_digest}"
+        )
+        self.relay_control_digests.show()
 
     def _export(self):
         if self.result is None:

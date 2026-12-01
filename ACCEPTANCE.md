@@ -11,7 +11,7 @@ This checklist follows the official Fall 2026 CS401 cryptography rubric, pages 1
 | Integration tests | 2 | test_three_stage_tcp and framing tests, two-way verified bytes and ACK | Automated |
 | Three-laptop UAT | 1 | Record A→M→B and B→M→A, ~60 s spoken audio each | Pending |
 | Passive analysis | 2 | In Relay monitor, compare M's direction, frame sizes, timestamps and ciphertext tail with matching audio digests on A/B | Software ready / physical observation pending |
-| Active analysis | 4 | Source-generated valid and invalid fixtures cross M. The receiver rejects the invalid record before playback and the sender observes no ACK | Controlled receiver evidence / instructor confirmation of MITM demonstration scope and physical run pending |
+| Active analysis | 4 | In Local Lab, M receives a valid synthetic record from A, changes its ciphertext on private rehearsal links and forwards it to B. The record fingerprints differ. B rejects it before playback and emits no ACK. | Local demonstration verified / instructor acceptance of demo format pending |
 | Presentation | 2 | Eight-slide PowerPoint with diagram GIF and cost chart | Update with current GUI and results, full author details, explicit math, and verified acceptance evidence |
 | IEEE article | 2 | Editable IEEE-format article with math, architecture, two GUI views, a benchmark chart and results tables | Complete author details and physical results before submitting |
 | Early submission | 1 | Paper and deck two days before confirmed slot; keep receipt | Confirm booking / actual submission pending |
@@ -26,14 +26,14 @@ Record date, software revision, OS, device names, assigned roles, relay address,
 | UAT-01 | A speaks ~60 s; B verifies, plays and reports matching SHA-256 | Pending | |
 | UAT-02 | B speaks ~60 s; A verifies, plays and reports matching SHA-256 | Pending | |
 | UAT-03 | M displays direction, size and timing; M has no shared key | Pending | |
-| UAT-04 | B plays valid fixture; rejects negative fixture; A sees no success ACK for it | Pending | |
+| UAT-04 | Show that M changes the protected record in the instructor-approved active demonstration and that B rejects it without audio or a success ACK | Pending | |
 | UAT-05 | Disconnect, reconnect and send a new valid note | Pending | |
 
 Capture role screenshots, anonymized CSV and actual error outcomes. Record separately whether the TA accepts the active-case format. Team member 1 can operate A and explain crypto; member 2 can operate B and explain testing. Walk the examiner through M together.
 
 ## Rehearsal before the physical run
 
-Open **Local lab → Run rehearsal** to demonstrate two distinct 60-second audio records, the four relay frames and the matched digests and verified ACKs. The wrong-key control is a local receiver check. Export the evidence ZIP and use its summary and timeline during rehearsal. Record the three-laptop run separately in the table above. The supplied rubric assigns 20 regular marks and lists no bonus allocation for these features.
+Open **Local lab → Run rehearsal** to show the two 60-second exchanges and four passive relay frames. Under **Active MITM check**, compare the record fingerprints at A and M and inspect the rejection at B. Export the evidence ZIP for the merged valid timeline and the active check summary. Record the three-laptop run in the table above. The supplied rubric assigns 20 regular marks and lists no bonus allocation for these features.
 
 ## Before submitting the draft report and slides
 

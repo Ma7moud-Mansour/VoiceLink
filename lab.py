@@ -1,6 +1,7 @@
 """Repeatable local rehearsal using the production TCP relay and protocol."""
 import math
 import os
+import select
 import socket
 import struct
 import threading
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 from endpoint import RATE
 from evidence import combine, event, write_csv
 from relay import RelayFrame, accept_pair, serve_pair
-from voice_protocol import handshake, make_wav, read_frame, send_frame
+from voice_protocol import HEADER, NONCE_BYTES, RSA_BYTES, handshake, make_wav, read_frame, send_frame
 
 
 @lru_cache(maxsize=2)
@@ -50,11 +51,67 @@ class Exchange:
 
 
 @dataclass(frozen=True)
+class RelayIntegrity:
+    original_digest: str
+    forwarded_digest: str
+    rejection: str
+
+
+@dataclass(frozen=True)
 class LabResult:
     exchanges: tuple[Exchange, ...]
     frames: tuple[RelayFrame, ...]
     rows: dict
     wrong_key_reason: str
+    relay_integrity: RelayIntegrity
+
+
+def _receive_voice(receiver, source, conn, observations):
+    packet = read_frame(conn)
+    kind, mid, wav, _ = receiver.open(packet)
+    if kind != b"V":
+        raise RuntimeError("The rehearsal expected a voice record.")
+    observations.append(event(receiver.sid, mid, source, receiver.role.decode(), "voice verified",
+                              len(packet) + 4, sha256(wav).hexdigest()))
+    send_frame(conn, receiver.seal(b"K", mid, b"verified")[0])
+    return mid, wav
+
+
+def _check_relay_integrity(sender, receiver):
+    """Send one generated fixture through two private links connecting A, M and B."""
+    wav = make_wav(bytes(320))
+    mid = os.urandom(16)
+    original, _ = sender.seal(b"V", mid, wav)
+    if replace(receiver).open(original)[:3] != (b"V", mid, wav):
+        raise RuntimeError("The unchanged rehearsal control did not open.")
+    last_received = receiver.received
+    verified = []
+
+    source, relay_input = socket.socketpair()
+    with source, relay_input:
+        relay_output, target = socket.socketpair()
+        with relay_output, target:
+            for conn in (source, relay_input, relay_output, target):
+                conn.settimeout(2)
+            send_frame(source, original)
+
+            # M only sees the framed bytes of this locally generated fixture.
+            forwarded = bytearray(read_frame(relay_input))
+            forwarded[HEADER.size + RSA_BYTES + NONCE_BYTES] ^= 1
+            send_frame(relay_output, bytes(forwarded))
+
+            try:
+                _receive_voice(receiver, "A", target, verified)
+            except ValueError as error:
+                if str(error) != "Integrity verification failed":
+                    raise
+                reason = str(error)
+            else:
+                raise RuntimeError("B unexpectedly accepted the record altered by M.")
+            if verified or receiver.received != last_received or select.select([relay_output], [], [], 0)[0]:
+                raise RuntimeError("B emitted a receipt or accepted audio for the altered record.")
+
+    return RelayIntegrity(sha256(original).hexdigest(), sha256(forwarded).hexdigest(), reason)
 
 
 def run_rehearsal(on_step=lambda _stage, _message: None, on_frame=None):
@@ -106,14 +163,9 @@ def run_rehearsal(on_step=lambda _stage, _message: None, on_frame=None):
                     send_frame(tx, record)
                     rows[source].append(event(a.sid, mid, source, source, "voice sent",
                                               len(record) + 4, digest))
-                    received = read_frame(rx)
-                    kind, seen, recovered, _ = receiver.open(received)
-                    if (kind, seen, recovered) != (b"V", mid, wav):
+                    seen, recovered = _receive_voice(receiver, source, rx, rows[target])
+                    if (seen, recovered) != (mid, wav):
                         raise RuntimeError(f"Audio comparison failed at endpoint {target}.")
-                    rows[target].append(event(a.sid, mid, source, target, "voice verified",
-                                              len(received) + 4, sha256(recovered).hexdigest()))
-                    ack, _ = receiver.seal(b"K", mid, b"verified")
-                    send_frame(rx, ack)
                     receipt = read_frame(tx)
                     if sender.open(receipt)[:3] != (b"K", mid, b"verified"):
                         raise RuntimeError(f"Endpoint {source} did not verify the receipt.")
@@ -133,13 +185,14 @@ def run_rehearsal(on_step=lambda _stage, _message: None, on_frame=None):
                 else:
                     raise RuntimeError("The wrong-key control unexpectedly opened a record.")
                 on_step("integrity", "Integrity verification failed. The receiver produced no audio.")
+                relay_integrity = _check_relay_integrity(a, b)
         finally:
             stop.set()
             worker.join(5)
 
     if lab_failure or worker.is_alive() or len(frames) != 4:
         raise RuntimeError("The relay did not record all four rehearsal frames.")
-    return LabResult(tuple(exchanges), tuple(frames), rows, reason)
+    return LabResult(tuple(exchanges), tuple(frames), rows, reason, relay_integrity)
 
 
 def export_rehearsal(result, destination):
@@ -154,9 +207,17 @@ def export_rehearsal(result, destination):
         summary = work / "voice_journey_summary.md"
         combine(sources, timeline, summary)
         with summary.open("a", encoding="utf-8") as output:
+            integrity = result.relay_integrity
             output.write("\n### Local rehearsal\n\n"
                          "Both 60-second notes were synthetic and crossed a loopback relay.\n"
-                         f"Wrong-key control: {result.wrong_key_reason}.\n")
+                         f"Wrong-key control: {result.wrong_key_reason}.\n"
+                         "\n### Active MITM integrity check\n\n"
+                         "In the isolated synthetic check, M changed the ciphertext after receiving it from A. "
+                         "The unchanged control opened. B rejected the modified record before releasing audio "
+                         "and produced no acknowledgement.\n\n"
+                         f"- Record from A (SHA-256): `{integrity.original_digest}`\n"
+                         f"- Record forwarded by M (SHA-256): `{integrity.forwarded_digest}`\n"
+                         f"- Receiver result: {integrity.rejection}.\n")
         archive = work / "evidence.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             for path in (*sources, timeline, summary):

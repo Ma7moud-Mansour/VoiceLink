@@ -12,7 +12,7 @@ py -3.12 -m venv .venv
 
 Launch with `./.venv/Scripts/python.exe voicelink.py`.
 
-Open **Local lab → Run rehearsal** to demonstrate the protocol on this computer. Two distinct 60-second WAVs cross a real loopback relay. The app shows M's four forwarded frames, both SHA-256 matches, the verified ACKs and what happens when a separate local receiver uses a wrong key. **Export evidence** saves all three role logs, the merged timeline and a summary in one ZIP. **Load sample in studio** opens a synthetic note for preview or an endpoint exchange.
+Open **Local lab → Run rehearsal** to demonstrate the protocol on this computer. Two distinct 60-second WAVs cross a real loopback relay. The passive log shows M's four forwarded frames, and the endpoints verify both WAV digests and ACKs. In the **Active MITM check**, M changes a separate synthetic record on private rehearsal links. The panel shows the two record fingerprints and B's rejection, with no audio or ACK released. **Export evidence** saves the three role logs, the merged timeline and a summary with the active check. **Load sample in studio** opens a synthetic note for preview or an endpoint exchange.
 
 Press **F11** for fullscreen, **Ctrl+1/2/3** to switch views, and **Ctrl+R**, **Ctrl+O** or **Ctrl+Enter** in the studio to record, import or send.
 
@@ -45,7 +45,7 @@ python benchmark.py
 
 The integration tests exercise both 60-second directions through real TCP, the desktop relay monitor, the receiver's rejection state and evidence export. The benchmark writes ten repetitions and per-stage timings to `cost_lens.csv`. Per-stage timings exclude RSA key-pair generation, session MAC-key derivation and TCP transport. [Windows test results](test_results.txt)
 
-For the controlled negative demo, start a fresh relay and B, then run `python demo_fixture.py RELAY_IP endpoint.key` on A. Observe a playable control and a rejected entry on B. M handles only framed application data. This models the receiver's integrity decision. The course instructor must confirm that this demonstration satisfies the active-analysis criterion.
+The Local Lab active check uses the same receiver verification and receipt path as the local valid exchanges. The unchanged control opens successfully. B rejects the ciphertext changed by M before releasing audio, and the check verifies that no ACK was queued on the relay-facing link. The physical three-laptop acceptance run remains separate.
 
 ## Protocol
 

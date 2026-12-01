@@ -1,3 +1,14 @@
+Local Lab Active MITM check on Windows (2026-12-01, Africa/Cairo)
+Command: python -X utf8 -m unittest -v
+Result: 21 tests passed in 6.009s.
+
+PASS  The unchanged synthetic record opened successfully. M received it from A
+      on a private rehearsal link and forwarded different ciphertext to B.
+      The protected record fingerprints differed. B rejected the HMAC,
+      its receive state did not advance, and no audio or ACK was released.
+PASS  The desktop displayed the two fingerprints and exported both with the
+      rejection outcome. Both original 60-second exchanges still verified.
+
 VoiceLink v2 AES, RSA and HMAC checks on Windows (2026-12-01, Africa/Cairo)
 Command: python -X utf8 -m unittest -v
 Result: 21 tests passed in 6.248s.
