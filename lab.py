@@ -1,7 +1,6 @@
 """Repeatable local rehearsal using the production TCP relay and protocol."""
 import math
 import os
-import select
 import socket
 import struct
 import threading
@@ -17,7 +16,10 @@ from tempfile import TemporaryDirectory
 from endpoint import RATE
 from evidence import combine, event, write_csv
 from relay import RelayFrame, accept_pair, serve_pair
-from voice_protocol import HEADER, NONCE_BYTES, RSA_BYTES, handshake, make_wav, read_frame, send_frame
+from voice_protocol import (
+    HEADER, LIVE_BYTES, LIVE_END, LIVE_PCM, LIVE_START, NONCE_BYTES, RSA_BYTES,
+    handshake, make_wav, read_frame, send_frame,
+)
 
 
 @lru_cache(maxsize=2)
@@ -55,6 +57,7 @@ class RelayIntegrity:
     original_digest: str
     forwarded_digest: str
     rejection: str
+    recovered_bytes: int
 
 
 @dataclass(frozen=True)
@@ -78,14 +81,10 @@ def _receive_voice(receiver, source, conn, observations):
 
 
 def _check_relay_integrity(sender, receiver):
-    """Send one generated fixture through two private links connecting A, M and B."""
-    wav = make_wav(bytes(320))
+    """Check rejection and recovery with generated PCM on two private links."""
     mid = os.urandom(16)
-    original, _ = sender.seal(b"V", mid, wav)
-    if replace(receiver).open(original)[:3] != (b"V", mid, wav):
-        raise RuntimeError("The unchanged rehearsal control did not open.")
-    last_received = receiver.received
-    verified = []
+    first = LIVE_PCM + bytes(LIVE_BYTES)
+    later = LIVE_PCM + b"\x00\x02" * (LIVE_BYTES // 2)
 
     source, relay_input = socket.socketpair()
     with source, relay_input:
@@ -93,6 +92,18 @@ def _check_relay_integrity(sender, receiver):
         with relay_output, target:
             for conn in (source, relay_input, relay_output, target):
                 conn.settimeout(2)
+
+            def verify_forwarded(payload):
+                send_frame(source, sender.seal(b"L", mid, payload)[0])
+                send_frame(relay_output, read_frame(relay_input))
+                if receiver.open(read_frame(target))[:3] != (b"L", mid, payload):
+                    raise RuntimeError("The authentic live record did not open at B.")
+
+            verify_forwarded(LIVE_START)
+            original, _ = sender.seal(b"L", mid, first)
+            if replace(receiver).open(original)[:3] != (b"L", mid, first):
+                raise RuntimeError("The unchanged rehearsal control did not open.")
+            last_received = receiver.received
             send_frame(source, original)
 
             # M only sees the framed bytes of this locally generated fixture.
@@ -101,17 +112,19 @@ def _check_relay_integrity(sender, receiver):
             send_frame(relay_output, bytes(forwarded))
 
             try:
-                _receive_voice(receiver, "A", target, verified)
+                receiver.open(read_frame(target))
             except ValueError as error:
                 if str(error) != "Integrity verification failed":
                     raise
                 reason = str(error)
             else:
                 raise RuntimeError("B unexpectedly accepted the record altered by M.")
-            if verified or receiver.received != last_received or select.select([relay_output], [], [], 0)[0]:
-                raise RuntimeError("B emitted a receipt or accepted audio for the altered record.")
+            if receiver.received != last_received:
+                raise RuntimeError("B advanced the receive sequence for the altered record.")
+            verify_forwarded(later)
+            verify_forwarded(LIVE_END)
 
-    return RelayIntegrity(sha256(original).hexdigest(), sha256(forwarded).hexdigest(), reason)
+    return RelayIntegrity(sha256(original).hexdigest(), sha256(forwarded).hexdigest(), reason, len(later) - 1)
 
 
 def run_rehearsal(on_step=lambda _stage, _message: None, on_frame=None):
@@ -213,11 +226,12 @@ def export_rehearsal(result, destination):
                          f"Wrong-key control: {result.wrong_key_reason}.\n"
                          "\n### Active MITM integrity check\n\n"
                          "In the isolated synthetic check, M changed the ciphertext after receiving it from A. "
-                         "The unchanged control opened. B rejected the modified record before releasing audio "
-                         "and produced no acknowledgement.\n\n"
+                         "The unchanged control opened. B rejected the modified live record before releasing audio. "
+                         "B then recovered the next authentic PCM block in the same stream.\n\n"
                          f"- Record from A (SHA-256): `{integrity.original_digest}`\n"
                          f"- Record forwarded by M (SHA-256): `{integrity.forwarded_digest}`\n"
-                         f"- Receiver result: {integrity.rejection}.\n")
+                         f"- Receiver result: {integrity.rejection}.\n"
+                         f"- Verified PCM after rejection: {integrity.recovered_bytes:,} bytes.\n")
         archive = work / "evidence.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             for path in (*sources, timeline, summary):

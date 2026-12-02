@@ -8,20 +8,22 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtGui import QColor, QFont, QIntValidator, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QAbstractSpinBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QProgressBar, QScrollArea,
-    QSizePolicy, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from desktop_theme import (
     AMBER, INK, LILAC, MINT, MUTED, QUIET, ROSE, ComboBox, Route, Waveform,
     action, badge, duration, icon, label, panel, set_badge, variant,
 )
-from endpoint import Capture, Clip, EndpointConnection, Playback, RECORD_SECONDS, create_key, measure_peaks, read_key
-from evidence import write_csv
-from voice_protocol import LAYERS
+from endpoint import (
+    Capture, Clip, EndpointConnection, LiveInput, LiveOutput, Playback, create_key, measure_peaks, read_key,
+)
+from evidence import write_csv, write_live_csv
+from voice_protocol import LAYERS, LIVE_END, LIVE_PCM, LIVE_START, RECORD_SECONDS
 
 OUTCOME = {
     "Sending": "warm", "Awaiting ACK": "warm", "Delivered": "good",
@@ -82,10 +84,9 @@ class SettingsDialog(QDialog):
         fields.setHorizontalSpacing(18)
         fields.setVerticalSpacing(9)
         self.host = QLineEdit(settings.host)
-        self.port = QSpinBox()
-        self.port.setRange(1, 65535)
-        self.port.setValue(settings.port)
-        self.port.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.port = QLineEdit(str(settings.port))
+        self.port.setAccessibleName("TCP port")
+        self.port.setValidator(QIntValidator(1, 65535, self.port))
         self.role = ComboBox()
         self.role.addItems(("A", "B"))
         self.role.setCurrentText(settings.role)
@@ -149,12 +150,16 @@ class SettingsDialog(QDialog):
         if not host or not path:
             self._show_error("Enter a relay address and choose a key.")
             return
+        port, valid = self.port.validator().locale().toInt(self.port.text())
+        if not valid or not 1 <= port <= 65535:
+            self._show_error("Enter a TCP port from 1 to 65535.")
+            return
         try:
             self.key = read_key(path)
         except (OSError, ValueError) as error:
             self._show_error(str(error))
             return
-        self.settings = Settings(host, self.port.value(), self.role.currentText(), path)
+        self.settings = Settings(host, port, self.role.currentText(), path)
         self.accept()
 
 
@@ -390,11 +395,14 @@ class Studio(QWidget):
         self.audio = queue.Queue()
         self.playback = Playback(self.audio)
         self.play_target = None
+        self.live_input = self.live_output = None
+        self.live_sending = False
         self.clip = self.capture = None
         self.capture_started = 0
         self.outgoing = {}
         self.notes = []
         self.events = []
+        self.live_reports = []
         body = QHBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(14)
@@ -469,9 +477,19 @@ class Studio(QWidget):
         self.mic.view().setMinimumWidth(330)
         tools = QHBoxLayout()
         tools.addWidget(self.mic)
-        self.notice = label("Connect an endpoint to send notes.", "hint", True)
+        self.notice = label("Connect an endpoint for live voice and note delivery.", "hint", True)
         tools.addWidget(self.notice, 1)
         body.addLayout(tools)
+        live = QHBoxLayout()
+        live.addWidget(label("Live voice", "subheading"))
+        self.live_state = badge("Offline")
+        live.addWidget(self.live_state)
+        live.addStretch()
+        self.live_button = action("Start live", "primary", "record")
+        self.live_button.setToolTip("Stream the selected microphone to the peer for up to one minute.")
+        self.live_button.clicked.connect(self.toggle_live)
+        live.addWidget(self.live_button)
+        body.addLayout(live)
         QTimer.singleShot(0, self.refresh_devices)
         return card
 
@@ -487,6 +505,8 @@ class Studio(QWidget):
         export = action("Export", "quiet", "export")
         export.setProperty("hasMenu", "true")
         export_menu = QMenu(export)
+        self.live_export = export_menu.addAction("Live session CSV…", self.export_live)
+        self.live_export.setEnabled(False)
         export_menu.addAction("Endpoint journey CSV…", self.export_journey)
         export_menu.addAction("Layer timings CSV…", self.export_timings)
         export.setMenu(export_menu)
@@ -563,11 +583,18 @@ class Studio(QWidget):
                     self._update_row(note, item)
         self.connection = None
         self.paired = self.sending = False
+        if self.live_input:
+            self.live_input.stop()
+        if self.live_output:
+            self.live_output.stop()
+            self.live_output = None
         self.state_changed.emit("Offline", "neutral", self.settings.role)
         self.notify(reason)
         self._refresh_controls()
 
     def record(self):
+        if not self.record_button.isEnabled():
+            return
         if self.capture:
             self.stop_capture()
             return
@@ -643,6 +670,8 @@ class Studio(QWidget):
             self._play(note, note.clip)
 
     def _play(self, target, clip):
+        if self.live_input or self.live_output:
+            return
         if self.play_target is target or (isinstance(target, str) and self.play_target == target):
             self._stop_playback()
         else:
@@ -660,17 +689,89 @@ class Studio(QWidget):
 
     def _refresh_controls(self):
         recording = self.capture is not None
-        self.mic.setEnabled(not recording)
+        live = self.live_input is not None or self.live_output is not None
+        self.mic.setEnabled(not recording and self.live_input is None)
         self.open_button.setEnabled(not recording)
-        self.preview.setEnabled(not recording and self.clip is not None)
+        self.preview.setEnabled(not recording and not live and self.clip is not None)
         self.preview.setText("Stop preview" if self.play_target == "draft" else "Preview")
-        self.send_button.setEnabled(self.paired and self.clip is not None and not recording and not self.sending)
+        self.send_button.setEnabled(self.paired and self.clip is not None and not recording
+                                    and not self.sending and not live)
+        self.record_button.setEnabled(recording or not live)
         self.record_button.setText("Stop" if recording else "Record")
         variant(self.record_button, "variant", "danger" if recording else "secondary")
         self.record_button.setIcon(icon("stop" if recording else "record", ROSE if recording else MUTED))
         note = self._selected_note()
-        self.journey.play.setEnabled(not recording)
+        self.journey.play.setEnabled(not recording and not live)
         self.journey.play.setText("Stop playback" if note and self.play_target is note else "Play note")
+        self._refresh_live_controls()
+
+    def _refresh_live_controls(self):
+        capture = self.live_input
+        self.live_button.setEnabled(self.paired and not self.capture and not self.sending
+                                    and (capture is None or not capture.stopped.is_set()))
+        self.live_button.setText("Stop live" if capture else "Start live")
+        self.live_button.setIcon(icon("stop" if capture else "record", ROSE if capture else INK))
+        variant(self.live_button, "variant", "danger" if capture else "primary")
+        if not self.paired:
+            state, tone = "Offline", "neutral"
+        elif capture and capture.stopped.is_set():
+            state, tone = "Stopping mic", "warm"
+        elif self.live_sending and self.live_output:
+            state, tone = "Sending and receiving", "good"
+        elif self.live_sending:
+            state, tone = "Sending live", "good"
+        elif self.live_output:
+            state, tone = "Receiving live", "good"
+        elif capture:
+            state, tone = "Opening mic", "warm"
+        else:
+            state, tone = "Ready", "neutral"
+        if self.live_state.text() != state:
+            set_badge(self.live_state, state, tone)
+
+    def toggle_live(self):
+        if not self.live_button.isEnabled():
+            return
+        if self.live_input:
+            self.live_input.stop()
+        else:
+            self._stop_playback()
+            self.live_input = LiveInput(self.connection, self.mic.currentData(), self.audio)
+            self.live_input.start()
+            self.notify("Live microphone audio is limited to one minute per turn.")
+        self._refresh_controls()
+
+    def _receive_live(self, source, mid, body):
+        if body == LIVE_START:
+            if self.live_output:
+                self.live_output.stop()
+            self._stop_playback()
+            self.live_output = LiveOutput(source, mid, self.audio, self.playback.device_lock)
+            self.live_output.start()
+            self.state_changed.emit("Peer authenticated", "good", source.role)
+            self._refresh_controls()
+        elif self.live_output and self.live_output.mid == mid:
+            if body == LIVE_END:
+                self.live_output.finish()
+            elif body.startswith(LIVE_PCM):
+                self.live_output.add(body[1:])
+
+    def _live_audio_event(self, worker, kind, data):
+        if kind == "started":
+            self.live_sending = True
+        elif kind == "finished":
+            if worker is self.live_input:
+                self.live_input = None
+                self.live_sending = False
+            else:
+                self.live_output = None
+        elif kind in ("error", "warning") and self.paired:
+            if kind == "error":
+                device = "microphone" if worker is self.live_input else "speaker"
+                self.notify(f"Live {device} audio stopped: {data}", "error")
+            else:
+                self.notify(data, "warm")
+        self._refresh_controls()
 
     def send(self):
         if not self.send_button.isEnabled():
@@ -721,6 +822,13 @@ class Studio(QWidget):
             self._network_event(*self.network.get_nowait())
         while not self.audio.empty():
             ticket, kind, data = self.audio.get_nowait()
+            if kind == "live_report":
+                self.live_reports.append(data)
+                self.live_export.setEnabled(True)
+                continue
+            if ticket is self.live_input or ticket is self.live_output:
+                self._live_audio_event(ticket, kind, data)
+                continue
             if ticket is not self.playback.current:
                 continue
             if kind == "progress" and self.play_target == "draft":
@@ -787,12 +895,29 @@ class Studio(QWidget):
             self.state_changed.emit("Peer authenticated", "good", source.role)
             self._append_note(Note(source.peer, False, "Verified", clip, mid,
                                    stages=stages, record_bytes=size))
+        elif kind == "live":
+            self._receive_live(source, *data)
         elif kind == "rejected":
-            self._append_note(Note(source.peer, False, "Rejected", None, reason=data[0]), select=True)
-            self.notify("The receiver rejected a frame. No audio was released.", "warm")
+            if not self.live_output:
+                self._append_note(Note(source.peer, False, "Rejected", None, reason=data[0]), select=True)
+            self.notify("The receiver discarded an unverified frame.", "warm")
         elif kind == "offline":
             self.disconnect(data[0])
             variant(self.notice, "look", "warm")
+
+    def export_live(self):
+        if not self.live_reports:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export live sessions",
+                                               f"VoiceLink_live_{self.settings.role}.csv", "CSV (*.csv)")
+        if path:
+            try:
+                with open(path, "w", newline="", encoding="utf-8") as output:
+                    write_live_csv(output, sorted(self.live_reports, key=lambda row: row[5]))
+            except OSError as error:
+                self.notify(str(error), "error")
+            else:
+                self.notify("Live session summary exported.")
 
     def export_journey(self):
         rows = [row for row in self.events if row[4] == self.settings.role]

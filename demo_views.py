@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QLineEdit, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -77,7 +77,7 @@ class FrameTable(QTableWidget):
             if column == 3:
                 item.setTextAlignment(self.right_align)
             if column == 2:
-                item.setForeground(QColor(MINT if frame.kind == "Voice" else
+                item.setForeground(QColor(MINT if frame.kind in ("Voice", "Live") else
                                            LILAC if frame.kind == "ACK" else AMBER))
             self.setItem(row, column, item)
         self.scrollToBottom()
@@ -93,7 +93,7 @@ class RelayMonitor(QWidget):
         self.journey_rows = []
         self.buffer = b""
         self.stopping = False
-        self.voice_count = self.ack_count = self.total = 0
+        self.voice_count = self.live_count = self.ack_count = self.total = 0
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(14)
@@ -115,7 +115,6 @@ class RelayMonitor(QWidget):
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
         self.port.setValue(4180)
-        self.port.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.port.setAccessibleName("Relay TCP port")
         port_form = QFormLayout()
         port_form.addRow("TCP port", self.port)
@@ -130,7 +129,8 @@ class RelayMonitor(QWidget):
         body.addWidget(setup)
 
         numbers = QHBoxLayout()
-        self.voice_metric = metric(numbers, "VOICE FRAMES", "0")
+        self.voice_metric = metric(numbers, "NOTE FRAMES", "0")
+        self.live_metric = metric(numbers, "LIVE FRAMES", "0")
         self.ack_metric = metric(numbers, "ACK FRAMES", "0")
         self.bytes_metric = metric(numbers, "FRAMED BYTES", "0")
         body.addLayout(numbers)
@@ -194,7 +194,7 @@ class RelayMonitor(QWidget):
                     self.bound_to = f"{event['host']}:{event['port']}"
                     self.table.setRowCount(0)
                     self.journey_rows.clear()
-                    self.voice_count = self.ack_count = self.total = 0
+                    self.voice_count = self.live_count = self.ack_count = self.total = 0
                     self._update_counts()
                     self.toggle.setText("Stop relay")
                     self.toggle.setEnabled(True)
@@ -215,6 +215,7 @@ class RelayMonitor(QWidget):
                     frame = RelayFrame(**event)
                     self.table.append(frame)
                     self.voice_count += frame.kind == "Voice"
+                    self.live_count += frame.kind == "Live"
                     self.ack_count += frame.kind == "ACK"
                     self.total += frame.frame_bytes
                     self._update_counts()
@@ -223,6 +224,7 @@ class RelayMonitor(QWidget):
 
     def _update_counts(self):
         self.voice_metric.setText(f"{self.voice_count:,}")
+        self.live_metric.setText(f"{self.live_count:,}")
         self.ack_metric.setText(f"{self.ack_count:,}")
         self.bytes_metric.setText(f"{self.total:,}")
 
@@ -382,7 +384,7 @@ class LocalLab(QWidget):
         title.addWidget(self.relay_control)
         proof.addLayout(title)
         self.relay_control_text = label(
-            "M changes a synthetic record on a private rehearsal link from A to B.", "muted", True
+            "B checks a synthetic live block on private rehearsal links from A through M.", "muted", True
         )
         proof.addWidget(self.relay_control_text)
         self.relay_control_digests = label("", "mono", True)
@@ -480,7 +482,7 @@ class LocalLab(QWidget):
         self.run.setEnabled(True)
         self.run.setText("Run again")
         self.export.setEnabled(True)
-        self._info("Both deliveries verified. B rejected the synthetic record changed by M.")
+        self._info("Both notes verified. B rejected the altered live block and verified the following block.")
         self.relay_state.setText(f"Captured {len(result.frames)} frames on {self.bound_to}.")
         self.route.set_route(status="good", bilateral=True)
         first = result.exchanges[0]
@@ -494,7 +496,7 @@ class LocalLab(QWidget):
         integrity = result.relay_integrity
         set_badge(self.relay_control, "Rejected at B", "good")
         self.relay_control_text.setText(
-            "M changed the ciphertext. B rejected the HMAC and released no audio or acknowledgement."
+            "B discarded the altered block at the HMAC check and verified the next authentic audio block."
         )
         self.relay_control_digests.setText(
             f"A sent      {integrity.original_digest[:16]}…\n"

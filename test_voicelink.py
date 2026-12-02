@@ -18,7 +18,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from evidence import STAGES, combine, event, write_csv
 from relay import accept_pair, serve_pair
 from voice_protocol import (
-    GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, LAYERS, LIMIT, NONCE_BYTES,
+    GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, LAYERS, LIMIT, LIVE_BYTES, LIVE_END, LIVE_PCM,
+    LIVE_START, MAGIC, NONCE_BYTES,
     OAEP, RECORD_OVERHEAD, RSA_BITS, RSA_BYTES, RSA_EXPONENT, Session,
     handshake, make_wav, read_frame, samples, send_frame,
 )
@@ -46,6 +47,18 @@ class ProtocolTests(unittest.TestCase):
 
     def test_wav_round_trip(self):
         self.assertEqual(self.b.open(self.record)[2],self.wav)
+
+    def test_live_record_validates_pcm_and_control_payloads(self):
+        sequence = self.a.sent
+        malformed = (b"", b"\xff", LIVE_START + b"x", LIVE_END + b"x", LIVE_PCM + bytes(LIVE_BYTES - 1))
+        for payload in malformed:
+            with self.subTest(phase=payload[:1], length=len(payload)):
+                with self.assertRaisesRegex(ValueError, "Invalid live audio record"):
+                    self.a.seal(b"L", self.mid, payload)
+        self.assertEqual(self.a.sent, sequence)
+        for payload in (LIVE_START, LIVE_PCM + bytes(LIVE_BYTES), LIVE_END):
+            record, _ = self.a.seal(b"L", self.mid, payload)
+            self.assertEqual(self.b.open(record)[:3], (b"L", self.mid, payload))
 
     def test_independent_encryption(self):
         other = replace(self.a, sent=0).seal(b"V", self.mid, self.wav)[0]
@@ -166,7 +179,8 @@ class ProtocolTests(unittest.TestCase):
             address = listener.getsockname()
             pair = pool.submit(accept_pair, listener, 2)
             with socket.create_connection(address, timeout=2) as abandoned:
-                send_frame(abandoned, b"B" + os.urandom(HELLO_BYTES - 1))
+                greeting = b"B" + MAGIC
+                send_frame(abandoned, greeting + os.urandom(HELLO_BYTES - len(greeting)))
             with socket.create_connection(address, timeout=3) as right, \
                     socket.create_connection(address, timeout=3) as left:
                 a = pool.submit(handshake, left, b"A", self.key)

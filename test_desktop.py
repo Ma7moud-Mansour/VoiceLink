@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import zipfile
@@ -56,6 +57,8 @@ class DesktopTests(unittest.TestCase):
         return destination
 
     def test_desktop_routes_voice_and_exports_three_evidence_sources(self):
+        from PySide6.QtTest import QTest
+
         from endpoint import create_key, read_key
         from evidence import combine
         from lab import synthetic_wav
@@ -75,17 +78,27 @@ class DesktopTests(unittest.TestCase):
         self.wait_for(lambda: a.relay.state.text() == "Listening", "Relay GUI did not start the relay")
         a.nav.button(0).click()
 
-        dialog = SettingsDialog(a.studio, Settings(port=port))
+        dialog = SettingsDialog(a.studio, Settings())
+        self.assertEqual(dialog.port.text(), "4180")
         dialog._validate()
         self.assertTrue(dialog.error.text())
         dialog.key_path.setText(str(key_path))
+        for invalid in ("", "0", "65536"):
+            dialog.port.setText(invalid)
+            dialog._validate()
+            self.assertIn("1 to 65535", dialog.error.text())
+            self.assertFalse(dialog.result())
+        dialog.port.selectAll()
+        QTest.keyClicks(dialog.port, str(port))
+        self.assertEqual(dialog.port.text(), str(port))
         dialog._validate()
         self.assertTrue(dialog.result())
+        self.assertEqual(dialog.settings.port, port)
         a.studio.connect_endpoint(dialog.settings, dialog.key)
         a.connection.click()
         self.assertEqual(a.status.text(), "Offline")
-        for endpoint, role in ((b, "B"), (a, "A")):
-            endpoint.studio.connect_endpoint(Settings(port=port, role=role), key)
+        b.studio.connect_endpoint(Settings(port=port, role="B"), key)
+        a.studio.connect_endpoint(dialog.settings, dialog.key)
         self.wait_for(lambda: a.studio.paired and b.studio.paired, "Endpoints did not pair")
         self.assertEqual(a.status.text(), "Awaiting verified record")
 
@@ -140,6 +153,8 @@ class DesktopTests(unittest.TestCase):
                     fixture.kill()
 
     def test_local_lab_exports_a_complete_rehearsal(self):
+        from voice_protocol import LIVE_BYTES
+
         window = self.window()
         window.nav.button(2).click()
         window.lab.run.click()
@@ -151,6 +166,7 @@ class DesktopTests(unittest.TestCase):
         integrity = window.lab.result.relay_integrity
         self.assertEqual(window.lab.relay_control.text(), "Rejected at B")
         self.assertNotEqual(integrity.original_digest, integrity.forwarded_digest)
+        self.assertEqual(integrity.recovered_bytes, LIVE_BYTES)
         self.assertIn(integrity.original_digest[:16], window.lab.relay_control_digests.text())
         self.assertIn(integrity.forwarded_digest[:16], window.lab.relay_control_digests.text())
         zip_path = self.export(window.lab._export, "rehearsal.zip")
@@ -165,6 +181,112 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("M changed the ciphertext after receiving it from A", summary)
             self.assertIn(integrity.original_digest, summary)
             self.assertIn(integrity.forwarded_digest, summary)
+            self.assertIn("recovered the next authentic PCM block", summary)
+
+    def test_live_microphone_reaches_peer_before_sender_stops_in_both_directions(self):
+        import sounddevice
+        from evidence import LIVE_FIELDS
+        from studio import Settings
+        from voice_protocol import LIVE_BYTES, LIVE_FRAMES
+
+        a, b, m = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port = address.getsockname()[1]
+        m.nav.button(1).click()
+        m.relay.port.setValue(port)
+        m.relay.toggle.click()
+        self.wait_for(lambda: m.relay.state.text() == "Listening", "M did not start")
+        key = os.urandom(32)
+        for endpoint, role in ((a, "A"), (b, "B")):
+            endpoint.studio.connect_endpoint(Settings(port=port, role=role), key)
+        self.wait_for(lambda: a.studio.paired and b.studio.paired, "Endpoints did not pair")
+        self.assertFalse(a.studio.live_export.isEnabled())
+
+        turns = ((a, b, b"\x53\x02"), (b, a, b"\x42\x01"))
+        for index, (sender, receiver, marker) in enumerate(turns, start=1):
+            block = marker * (LIVE_BYTES // 2)
+            captured = threading.Event()
+            release = threading.Event()
+            self.addCleanup(release.set)
+            played = []
+
+            def capture(count):
+                self.assertEqual(count, LIVE_FRAMES)
+                if captured.is_set():
+                    release.wait()
+                captured.set()
+                return block, False
+
+            with (patch.object(sounddevice, "RawInputStream") as mic,
+                  patch.object(sounddevice, "RawOutputStream") as speaker):
+                mic.return_value.__enter__.return_value.read.side_effect = capture
+                speaker.return_value.__enter__.return_value.write.side_effect = lambda pcm: played.append(bytes(pcm))
+                sender.studio.live_button.click()
+                try:
+                    self.wait_for(lambda: played and sender.studio.live_state.text() == "Sending live"
+                                  and receiver.studio.live_state.text() == "Receiving live",
+                                  "Speaker did not receive audio while both studios showed a live stream")
+                    self.assertEqual(played, [block])
+                    self.assertFalse(sender.studio.record_button.isEnabled())
+                    sender.studio.live_button.click()
+                finally:
+                    release.set()
+                self.wait_for(lambda: sender.studio.live_input is None and receiver.studio.live_output is None,
+                              "Live stream did not close at both ends")
+                self.wait_for(lambda: m.relay.live_count == index * 3, "M did not see start, PCM and end")
+                self.assertEqual(played, [block])
+                self.assertEqual(receiver.status.text(), "Peer authenticated")
+                self.assertEqual(receiver.studio.notes, [])
+                self.assertTrue(sender.studio.record_button.isEnabled())
+        self.assertEqual(m.relay.journey_rows, [])
+        exports = {}
+        for endpoint, role in ((a, "A"), (b, "B")):
+            self.assertTrue(endpoint.studio.live_export.isEnabled())
+            path = self.export(endpoint.studio.live_export.trigger, f"VoiceLink_live_{role}.csv")
+            with path.open(newline="", encoding="utf-8") as csv_file:
+                reader = csv.DictReader(csv_file)
+                self.assertEqual(reader.fieldnames, list(LIVE_FIELDS))
+                rows = list(reader)
+            self.assertEqual([(row["sender"], row["receiver"]) for row in rows], [("A", "B"), ("B", "A")])
+            self.assertEqual(len({row["stream_id"] for row in rows}), 2)
+            for row in rows:
+                self.assertEqual(row["observer"], role)
+                self.assertEqual((row["audio_blocks"], row["audio_seconds"]), ("1", "0.1"))
+                self.assertGreaterEqual(float(row["elapsed_seconds"]), 0)
+                speaker, outcome = ("", "stopped") if row["sender"] == role else ("1", "complete")
+                self.assertEqual((row["speaker_blocks"], row["outcome"]), (speaker, outcome))
+            exports[role] = [(row["session_id"], row["stream_id"]) for row in rows]
+        self.assertEqual(exports["A"], exports["B"])
+
+    def test_live_microphone_ends_after_one_minute_of_samples(self):
+        import queue
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        import sounddevice
+        from endpoint import LiveInput
+        from evidence import LIVE_FIELDS
+        from voice_protocol import LIVE_BYTES, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE
+
+        connection = Mock(cancelled=threading.Event(), session=SimpleNamespace(sid=bytes(16)), role="A", peer="B")
+        events = queue.Queue()
+        worker = LiveInput(connection, None, events)
+        with patch.object(sounddevice, "RawInputStream") as mic:
+            read = mic.return_value.__enter__.return_value.read
+            read.return_value = (bytes(LIVE_BYTES), False)
+            worker._run()
+        self.assertEqual(read.call_count * LIVE_FRAMES, RATE * 60)
+        sent = connection.send_live.call_args_list
+        self.assertEqual([record.args[1][:1] for record in sent],
+                         [LIVE_START] + [LIVE_PCM] * read.call_count + [LIVE_END])
+        self.assertEqual(len({record.args[0] for record in sent}), 1)
+        self.assertEqual(events.get_nowait()[1], "started")
+        _, kind, report = events.get_nowait()
+        self.assertEqual(kind, "live_report")
+        row = dict(zip(LIVE_FIELDS, report, strict=True))
+        self.assertEqual((row["outcome"], row["audio_seconds"], row["audio_blocks"]),
+                         ("limit_reached", 60, read.call_count))
 
     def test_unavailable_input_device_leaves_the_draft_intact(self):
         import sounddevice

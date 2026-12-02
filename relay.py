@@ -45,18 +45,19 @@ def serve_pair(left, right, observe=print, evidence=None, on_frame=None):
                 tail = ""
                 if len(data) >= RECORD_OVERHEAD:
                     magic, sid, sender, kind, _, mid = HEADER.unpack_from(data)
-                    if magic == MAGIC and sender == role.encode() and kind in (b"V", b"K"):
-                        label = "Voice" if kind == b"V" else "ACK"
-                        row = event(sid, mid, role if kind == b"V" else peer, "M",
-                                    "voice forwarded" if kind == b"V" else "ack forwarded",
-                                    frame_bytes=len(data) + 4)
+                    if magic == MAGIC and sender == role.encode() and kind in (b"V", b"K", b"L"):
+                        label = {b"V": "Voice", b"K": "ACK", b"L": "Live"}[kind]
+                        if kind != b"L":
+                            row = event(sid, mid, role if kind == b"V" else peer, "M",
+                                        "voice forwarded" if kind == b"V" else "ack forwarded",
+                                        frame_bytes=len(data) + 4)
                         cipher_end = len(data) - HMAC_BYTES - GCM_TAG_BYTES
                         cipher_start = HEADER.size + RSA_BYTES + NONCE_BYTES
                         tail = data[max(cipher_start, cipher_end - 8):cipher_end].hex()
                 utc = row[0] if row else datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                 with observer_lock:
                     if observe:
-                        observe(f"{time.strftime('%H:%M:%S')} {role} -> {peer} {len(data)} bytes | tail {tail}")
+                        observe(f"{time.strftime('%H:%M:%S')} {role} -> {peer} {label} {len(data)} bytes | tail {tail}")
                     if evidence and row:
                         evidence(row)
                     if on_frame:
@@ -92,9 +93,10 @@ def accept_pair(server, pairing_timeout=30, stop=None):
                 continue
             client, _ = server.accept()
             try:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 client.settimeout(5)
                 greeting = read_frame(client, limit=HELLO_BYTES)
-                if len(greeting) != HELLO_BYTES or greeting[:1] not in (b"A", b"B"):
+                if len(greeting) != HELLO_BYTES or not greeting.startswith((b"A" + MAGIC, b"B" + MAGIC)):
                     raise ValueError("Invalid endpoint greeting")
                 client.settimeout(None)
             except (OSError, EOFError, ValueError):

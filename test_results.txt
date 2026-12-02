@@ -1,3 +1,33 @@
+Live session CSV checks on Windows (2026-12-02, Africa/Cairo)
+Command: python -X utf8 -m unittest -v
+Result: 24 tests passed.
+
+PASS  The Connect endpoint dialog displayed port 4180 on Windows in both
+      roles. It accepted a manually typed port, used it for relay pairing,
+      and rejected blank and out-of-range values.
+PASS  A and B exported both directions from the Studio export menu after
+      live loopback playback. Each pair of rows shared a session and stream
+      ID and recorded the same PCM block count and audio duration. The
+      receiver reported the number of blocks written to the speaker.
+PASS  The sender report recorded 600 blocks and 60.0 seconds of audio
+      when the simulated input reached the one-minute capture limit.
+
+VoiceLink v3 live transport checks on Windows (2026-12-01, Africa/Cairo)
+Command: python -X utf8 -m unittest -v
+Result: 24 tests passed. The bidirectional live test passed five additional runs.
+
+PASS  A and B exchanged live PCM through a real loopback relay. Simulated
+      audio devices verified that the receiver wrote the exact source block
+      before the sender stopped, in both directions.
+PASS  The input worker stopped automatically after 60 seconds of PCM at
+      16 kHz and sent an end record for the same stream.
+PASS  On private Local Lab links, B discarded an altered synthetic live
+      record and verified the next authentic 3,200-byte PCM block.
+PASS  The relay monitor counted live records. The original WAV, receipt
+      and evidence-export tests still passed.
+
+Physical microphones, speakers and the three-laptop LAN run remain pending.
+
 Local Lab Active MITM check on Windows (2026-12-01, Africa/Cairo)
 Command: python -X utf8 -m unittest -v
 Result: 21 tests passed in 6.009s.

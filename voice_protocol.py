@@ -1,4 +1,4 @@
-"""VoiceLink v2: AES-GCM with RSA-OAEP key wrapping and an outer HMAC."""
+"""VoiceLink records protected by AES-GCM, RSA-OAEP and HMAC."""
 import hashlib
 import hmac
 import io
@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 LIMIT = 4 * 1024 * 1024
-MAGIC = b"VLC2"
+MAGIC = b"VLC3"
 HEADER = struct.Struct("!4s16sccQ16s")
 RSA_BITS = 3072
 RSA_BYTES = RSA_BITS // 8
@@ -23,10 +23,16 @@ RSA_EXPONENT = 65537
 NONCE_BYTES = 12
 GCM_TAG_BYTES = 16
 HMAC_BYTES = hashlib.sha256().digest_size
-HELLO_BYTES = 1 + 32 + RSA_BYTES + HMAC_BYTES
+HELLO_BYTES = 1 + len(MAGIC) + 32 + RSA_BYTES + HMAC_BYTES
 RECORD_OVERHEAD = HEADER.size + NONCE_BYTES + GCM_TAG_BYTES + RSA_BYTES + HMAC_BYTES
 LAYERS = ("AES-256-GCM", "RSA-OAEP-SHA256", "HMAC-SHA256")
-PROTOCOL = b"VoiceLink/2"
+PROTOCOL = b"VoiceLink/3"
+RATE = 16_000
+RECORD_SECONDS = 60
+LIVE_FRAMES = RATE // 10
+LIVE_BYTES = LIVE_FRAMES * 2
+LIVE_START, LIVE_PCM, LIVE_END = b"\x01", b"\x02", b"\x03"
+RECORD_KINDS = (b"V", b"K", b"L")
 OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
                     label=PROTOCOL + b"/wrap")
 
@@ -59,7 +65,7 @@ def make_wav(pcm):
         raise ValueError("Empty or partial audio sample")
     out = io.BytesIO()
     with wave.open(out, "wb") as audio:
-        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.setparams((1, 2, RATE, 0, "NONE", ""))
         audio.writeframes(pcm)
     return out.getvalue()
 
@@ -67,10 +73,10 @@ def make_wav(pcm):
 def samples(wav):
     try:
         with wave.open(io.BytesIO(wav), "rb") as audio:
-            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, 16000):
+            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, RATE):
                 raise ValueError("Use a mono 16 kHz 16-bit PCM WAV")
             frames = audio.getnframes()
-            if not 0 < frames <= 16000 * 65:
+            if not 0 < frames <= RATE * 65:
                 raise ValueError("Use a recording up to 65 seconds")
             pcm = audio.readframes(frames)
             if len(pcm) != frames * 2:
@@ -91,6 +97,13 @@ def measurement(layer, before, after, started):
     return LAYERS[layer], before, after, (time.perf_counter_ns() - started) / 1e6
 
 
+def validate_live(payload):
+    if payload in (LIVE_START, LIVE_END):
+        return
+    if payload[:1] != LIVE_PCM or len(payload) != LIVE_BYTES + 1:
+        raise ValueError("Invalid live audio record")
+
+
 @dataclass
 class Session:
     master: bytes = field(repr=False)
@@ -102,10 +115,12 @@ class Session:
     received: int = 0
 
     def seal(self, kind, msgid, payload):
-        if kind not in (b"V", b"K") or len(msgid) != 16:
+        if kind not in RECORD_KINDS or len(msgid) != 16:
             raise ValueError("Invalid record")
         if len(payload) + RECORD_OVERHEAD > LIMIT:
             raise ValueError("Frame size outside allowed range")
+        if kind == b"L":
+            validate_live(payload)
         self.sent += 1
         header = HEADER.pack(MAGIC, self.sid, self.role, kind, self.sent, msgid)
         mac_key = authentication_key(self.master, self.sid, self.role, kind)
@@ -132,7 +147,7 @@ class Session:
         header = record[:HEADER.size]
         magic, sid, direction, kind, seq, msgid = HEADER.unpack(header)
         peer = b"B" if self.role == b"A" else b"A"
-        if (magic, sid, direction) != (MAGIC, self.sid, peer) or kind not in (b"V", b"K"):
+        if (magic, sid, direction) != (MAGIC, self.sid, peer) or kind not in RECORD_KINDS:
             raise ValueError("Wrong protocol, peer or session")
         mac_key = authentication_key(self.master, sid, direction, kind)
 
@@ -161,6 +176,8 @@ class Session:
             raise ValueError("Integrity verification failed") from error
         if kind == b"V":
             samples(plain)
+        elif kind == b"L":
+            validate_live(plain)
         elif plain != b"verified":
             raise ValueError("Invalid acknowledgement")
         self.received = seq
@@ -172,17 +189,17 @@ def handshake(sock, role, master):
         raise ValueError("Invalid role or key")
     private_key = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
     modulus = private_key.public_key().public_numbers().n.to_bytes(RSA_BYTES, "big")
-    local = role + os.urandom(32) + modulus
+    local = role + MAGIC + os.urandom(32) + modulus
     context = PROTOCOL + b"/hello/"
     send_frame(sock, local + hmac.digest(master, context + local, "sha256"))
     remote = read_frame(sock, limit=HELLO_BYTES)
     peer = b"B" if role == b"A" else b"A"
-    if len(remote) != HELLO_BYTES or remote[:1] != peer:
+    if len(remote) != HELLO_BYTES or not remote.startswith(peer + MAGIC):
         raise ValueError("Invalid peer greeting. Both endpoints must use the current protocol.")
     announcement, tag = remote[:-HMAC_BYTES], remote[-HMAC_BYTES:]
     if not hmac.compare_digest(tag, hmac.digest(master, context + announcement, "sha256")):
         raise ValueError("Peer greeting authentication failed. Choose the same endpoint key on A and B.")
-    peer_modulus = int.from_bytes(announcement[33:], "big")
+    peer_modulus = int.from_bytes(announcement[-RSA_BYTES:], "big")
     if peer_modulus.bit_length() != RSA_BITS:
         raise ValueError("Invalid RSA public key in the peer greeting")
     public_key = rsa.RSAPublicNumbers(RSA_EXPONENT, peer_modulus).public_key()

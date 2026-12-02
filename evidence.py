@@ -1,7 +1,9 @@
 """Combine VoiceLink endpoint and relay evidence from a single demo run."""
 import argparse
 import csv
+import time
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -9,16 +11,43 @@ from statistics import median
 FIELDS = ("utc", "session", "message_id", "sender", "observer", "stage",
           "frame_bytes", "wav_sha256", "ack_ms")
 STAGES = ("voice sent", "voice forwarded", "voice verified", "ack forwarded", "ack verified")
+LIVE_FIELDS = ("session_id", "stream_id", "sender", "receiver", "observer", "started_utc", "ended_utc",
+               "elapsed_seconds", "audio_seconds", "audio_blocks", "speaker_blocks", "outcome")
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def event(sid, mid, sender, observer, stage, frame_bytes="", wav_sha256="", ack_ms=""):
-    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-    return now, sid.hex(), mid.hex(), sender, observer, stage, frame_bytes, wav_sha256, ack_ms
+    return utc_now(), sid.hex(), mid.hex(), sender, observer, stage, frame_bytes, wav_sha256, ack_ms
+
+
+@dataclass(frozen=True)
+class LiveTurn:
+    session: bytes
+    stream: bytes
+    sender: str
+    receiver: str
+    observer: str
+    started_utc: str = field(default_factory=utc_now)
+    started: float = field(default_factory=time.monotonic)
+
+    def finish(self, outcome, audio_blocks, audio_seconds, speaker_blocks=""):
+        return (self.session.hex(), self.stream.hex(), self.sender, self.receiver, self.observer,
+                self.started_utc, utc_now(), round(time.monotonic() - self.started, 3),
+                audio_seconds, audio_blocks, speaker_blocks, outcome)
 
 
 def write_csv(output, rows):
     writer = csv.writer(output)
     writer.writerow(FIELDS)
+    writer.writerows(rows)
+
+
+def write_live_csv(output, rows):
+    writer = csv.writer(output)
+    writer.writerow(LIVE_FIELDS)
     writer.writerows(rows)
 
 

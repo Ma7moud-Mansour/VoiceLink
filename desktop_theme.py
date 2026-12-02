@@ -78,6 +78,7 @@ QLineEdit, QSpinBox, QComboBox {
 }
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: #83edc5; }
 QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled { color: #8ca1ac; }
+QSpinBox QLineEdit { background: transparent; border: none; padding: 0; min-height: 0; }
 QComboBox::drop-down { width: 22px; border: 0; }
 QComboBox QAbstractItemView { background: #16262f; border: 1px solid #3a5460;
     alternate-background-color: #1b2c35; selection-background-color: #30584f; outline: 0; }

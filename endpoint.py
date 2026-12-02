@@ -1,7 +1,8 @@
-"""Desktop endpoint transport and WAV I/O. Workers report results through queues."""
+"""Desktop endpoint transport, live audio and WAV I/O."""
 import array
 import hashlib
 import os
+import queue
 import socket
 import sys
 import threading
@@ -9,14 +10,16 @@ import time
 from dataclasses import dataclass
 from functools import cached_property
 
-from evidence import event
+from evidence import LiveTurn, event
 from relay import close_socket
-from voice_protocol import LIMIT, RECORD_OVERHEAD, handshake, make_wav, read_frame, samples, send_frame
+from voice_protocol import (
+    LIMIT, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE, RECORD_OVERHEAD, RECORD_SECONDS,
+    handshake, make_wav, read_frame, samples, send_frame,
+)
 
-RATE = 16_000
-RECORD_SECONDS = 60
 CAPTURE_BYTES = RATE * 2 * RECORD_SECONDS
 MAX_WAV_BYTES = LIMIT - RECORD_OVERHEAD
+LIVE_BLOCK_LIMIT = RATE * RECORD_SECONDS // LIVE_FRAMES
 
 
 def create_key(path):
@@ -156,6 +159,151 @@ class Playback:
             self.current = None
 
 
+class LiveInput:
+    def __init__(self, connection, device, events):
+        self.connection = connection
+        self.device = device
+        self.events = events
+        self.stopped = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.stopped.set()
+
+    def _run(self):
+        mid = os.urandom(16)
+        turn = None
+        sent = 0
+        outcome = "stopped"
+        overflow = False
+        try:
+            import sounddevice
+
+            if self.stopped.is_set():
+                return
+            with sounddevice.RawInputStream(samplerate=RATE, channels=1, dtype="int16",
+                                            device=self.device, blocksize=LIVE_FRAMES) as mic:
+                if self.stopped.is_set():
+                    return
+                self.connection.send_live(mid, LIVE_START)
+                turn = LiveTurn(self.connection.session.sid, mid, self.connection.role,
+                                self.connection.peer, self.connection.role)
+                self.events.put((self, "started", None))
+                for _ in range(LIVE_BLOCK_LIMIT):
+                    if self.stopped.is_set():
+                        break
+                    pcm, lost = mic.read(LIVE_FRAMES)
+                    if self.stopped.is_set():
+                        break
+                    self.connection.send_live(mid, LIVE_PCM + bytes(pcm))
+                    sent += 1
+                    overflow |= lost
+                if sent == LIVE_BLOCK_LIMIT:
+                    outcome = "limit_reached"
+        except Exception as error:
+            outcome = "interrupted"
+            if not self.stopped.is_set() and not self.connection.cancelled.is_set():
+                self.events.put((self, "error", str(error)))
+        finally:
+            if turn:
+                if self.connection.cancelled.is_set():
+                    outcome = "interrupted"
+                else:
+                    try:
+                        self.connection.send_live(mid, LIVE_END)
+                    except OSError:
+                        outcome = "interrupted"
+                report = turn.finish(outcome, sent, sent * LIVE_FRAMES / RATE)
+                self.events.put((self, "live_report", report))
+            if overflow and not self.connection.cancelled.is_set():
+                self.events.put((self, "warning", "The microphone reported dropped samples."))
+            self.events.put((self, "finished", None))
+
+
+class LiveOutput:
+    def __init__(self, connection, mid, events, device_lock):
+        self.mid = mid
+        self.turn = LiveTurn(connection.session.sid, mid, connection.peer, connection.role, connection.role)
+        self.events = events
+        self.device_lock = device_lock
+        self.blocks = queue.Queue(maxsize=8)
+        self.ending = threading.Event()
+        self.remote_end = threading.Event()
+        self.cancelled = threading.Event()
+        self.meter_lock = threading.Lock()
+        self.received = 0
+        self.overrun = False
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def add(self, pcm):
+        with self.meter_lock:
+            if self.ending.is_set():
+                return
+            self.received += 1
+            try:
+                self.blocks.put_nowait(pcm)
+            except queue.Full:
+                self.overrun = True
+            if self.received >= LIVE_BLOCK_LIMIT:
+                self.ending.set()
+
+    def finish(self):
+        self.remote_end.set()
+        self.ending.set()
+
+    def stop(self):
+        self.cancelled.set()
+        self.ending.set()
+
+    def _run(self):
+        played = 0
+        outcome = "timed_out"
+        try:
+            import sounddevice
+
+            with self.device_lock:
+                if self.cancelled.is_set():
+                    return
+                with sounddevice.RawOutputStream(samplerate=RATE, channels=1, dtype="int16",
+                                                 blocksize=LIVE_FRAMES) as speaker:
+                    deadline = time.monotonic() + 3
+                    while not self.cancelled.is_set():
+                        try:
+                            block = self.blocks.get(timeout=.1)
+                        except queue.Empty:
+                            if self.ending.is_set() or time.monotonic() >= deadline:
+                                break
+                            continue
+                        if not self.cancelled.is_set():
+                            speaker.write(block)
+                            played += 1
+                            deadline = time.monotonic() + 3
+        except Exception as error:
+            outcome = "audio_error"
+            if not self.cancelled.is_set():
+                self.events.put((self, "error", str(error)))
+        finally:
+            with self.meter_lock:
+                self.ending.set()
+                received = self.received
+            if self.cancelled.is_set():
+                outcome = "interrupted"
+            elif outcome != "audio_error":
+                if self.remote_end.is_set():
+                    outcome = "complete"
+                elif received >= LIVE_BLOCK_LIMIT:
+                    outcome = "limit_reached"
+            report = self.turn.finish(outcome, received, received * LIVE_FRAMES / RATE, played)
+            self.events.put((self, "live_report", report))
+            if self.overrun and not self.cancelled.is_set():
+                self.events.put((self, "warning", "Live audio dropped packets to keep playback current."))
+            self.events.put((self, "finished", None))
+
+
 class EndpointConnection:
     """An independent TCP/crypto session with cancellation and serialized writes."""
 
@@ -186,6 +334,7 @@ class EndpointConnection:
                     close_socket(sock)
                     return
                 self.socket = sock
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(35)
             self.session = handshake(sock, self.role.encode(), self._key)
             sock.settimeout(None)
@@ -204,6 +353,8 @@ class EndpointConnection:
                                 frame_bytes=len(record) + 4, wav_sha256=clip.digest)
                     self._emit("received", mid, clip, stats, len(record), row)
                     self._send(b"K", mid, b"verified")
+                elif kind == b"L":
+                    self._emit("live", mid, body)
                 else:
                     row = event(self.session.sid, mid, self.role, self.role, "ack verified",
                                 frame_bytes=len(record) + 4)
@@ -221,7 +372,7 @@ class EndpointConnection:
         with self._write_lock:
             sock = self.socket
             if sock is None or self.cancelled.is_set():
-                raise ConnectionError("The connection closed before the note was sent.")
+                raise ConnectionError("The connection closed before the record was sent.")
             record, stats = self.session.seal(kind, mid, payload)
             send_frame(sock, record)
             return len(record), stats
@@ -239,6 +390,15 @@ class EndpointConnection:
                 self._close()
 
         threading.Thread(target=run, daemon=True).start()
+
+    def send_live(self, mid, body):
+        try:
+            self._send(b"L", mid, body)
+        except OSError as error:
+            if not self.cancelled.is_set():
+                self._emit("offline", str(error))
+            self._close()
+            raise
 
     def _close(self):
         with self._socket_lock:

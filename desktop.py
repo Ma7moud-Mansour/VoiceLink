@@ -15,7 +15,7 @@ from lab import synthetic_wav
 from studio import Studio
 
 PAGES = (
-    ("Voice studio", "Record, encrypt and exchange voice notes.", "wave"),
+    ("Voice studio", "Stream encrypted live audio or exchange voice notes.", "wave"),
     ("Relay monitor", "Run the keyless relay and inspect the traffic it forwards.", "relay"),
     ("Local lab", "Rehearse the full exchange and collect evidence on one computer.", "lab"),
 )
