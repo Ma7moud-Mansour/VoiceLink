@@ -1,4 +1,5 @@
 """The live relay monitor and the local rehearsal workbench."""
+import base64
 import json
 import queue
 import sys
@@ -13,9 +14,12 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_theme import AMBER, LILAC, MINT, ROSE, Route, action, badge, icon, label, panel, set_badge, variant
+from endpoint import LiveOutput, Playback
 from evidence import write_csv
-from lab import export_rehearsal, run_rehearsal
+from lab import export_rehearsal, open_passive_demo, run_rehearsal
+from listener import InvitedListener
 from relay import RelayFrame
+from voice_protocol import LIVE_END, LIVE_START
 
 
 def section(frame, margins=(17, 15, 17, 15)):
@@ -94,6 +98,10 @@ class RelayMonitor(QWidget):
         self.buffer = b""
         self.stopping = False
         self.voice_count = self.live_count = self.ack_count = self.total = 0
+        self.invited_listener = None
+        self.listener_output = None
+        self.listener_events = queue.Queue()
+        self.listener_device = threading.Lock()
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(14)
@@ -126,6 +134,13 @@ class RelayMonitor(QWidget):
         setup_box.addLayout(line)
         self.feedback = label("For a three-device demo, bind to M’s LAN IPv4 address.", "hint", True)
         setup_box.addWidget(self.feedback)
+        listen = QHBoxLayout()
+        self.listener_status = label("Listen to live microphone audio shared by A.", "hint", True)
+        listen.addWidget(self.listener_status, 1)
+        self.listener_button = action("Create listener invite…", "secondary", "link")
+        self.listener_button.clicked.connect(self._toggle_listener)
+        listen.addWidget(self.listener_button)
+        setup_box.addLayout(listen)
         body.addWidget(setup)
 
         numbers = QHBoxLayout()
@@ -150,10 +165,81 @@ class RelayMonitor(QWidget):
         self.table = FrameTable()
         box.addWidget(self.table, 1)
         body.addWidget(log, 1)
+        self.listener_timer = QTimer(self)
+        self.listener_timer.timeout.connect(self._poll_listener)
+        self.listener_timer.start(60)
 
     def _notify(self, text, kind="hint"):
         self.feedback.setText(text)
         variant(self.feedback, "look", kind)
+
+    def _toggle_listener(self):
+        if self.invited_listener:
+            self.invited_listener = None
+            self._stop_listener_output()
+            self.listener_button.setText("Create listener invite…")
+            self.listener_status.setText("Listening stopped.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Create M’s listener invite", "VoiceLink-listener.vli",
+                                               "VoiceLink invite (*.vli)")
+        if not path:
+            return
+        self.listener_button.setEnabled(False)
+        self.listener_status.setText("Creating the listener invite…")
+
+        def create():
+            try:
+                self.listener_events.put((None, "invite", InvitedListener.create(path)))
+            except (OSError, ValueError) as error:
+                self.listener_events.put((None, "error", str(error)))
+
+        threading.Thread(target=create, daemon=True).start()
+
+    def _poll_listener(self):
+        while not self.listener_events.empty():
+            worker, kind, value = self.listener_events.get_nowait()
+            if worker is None:
+                self.listener_button.setEnabled(True)
+                if kind == "invite":
+                    self.invited_listener = value
+                    self.listener_button.setText("Stop listening")
+                    self.listener_status.setText("Invite ready. Select the .vli file on A.")
+                else:
+                    self.listener_status.setText(value)
+            elif worker is self.listener_output:
+                if kind in ("error", "warning"):
+                    self.listener_status.setText(value)
+                if kind in ("error", "finished"):
+                    self.listener_output = None
+                if kind == "finished":
+                    self.listener_status.setText("Invite ready. Waiting for A’s shared audio.")
+
+    def _stop_listener_output(self):
+        if self.listener_output:
+            self.listener_output.stop()
+            self.listener_output = None
+            if self.invited_listener:
+                self.listener_status.setText("Invite ready. Waiting for A’s shared audio.")
+
+    def _shared_audio(self, protected):
+        if self.invited_listener is None:
+            return
+        try:
+            sid, mid, body = self.invited_listener.open(base64.b64decode(protected, validate=True))
+        except ValueError:
+            if self.listener_output is None:
+                self.listener_status.setText("Select the current listener invite on A.")
+            return
+        if body == LIVE_START:
+            self._stop_listener_output()
+            self.listener_output = LiveOutput(sid, "A", "M", mid, self.listener_events, self.listener_device)
+            self.listener_output.start()
+            self.listener_status.setText("Listening to A")
+        elif self.listener_output and self.listener_output.mid == mid:
+            if body == LIVE_END:
+                self.listener_output.finish()
+            else:
+                self.listener_output.add(body[1:])
 
     def _toggle(self):
         if self.process.state() != QProcess.ProcessState.NotRunning:
@@ -206,11 +292,14 @@ class RelayMonitor(QWidget):
                     set_badge(self.state, "Pair connected", "good")
                     self._notify(f"A and B are connected to {self.bound_to}.")
                 elif kind == "unpaired":
+                    self._stop_listener_output()
                     set_badge(self.state, "Listening", "good")
                     self._notify(f"Listening on {self.bound_to} · ready for the next pair.")
                 elif kind == "journey":
                     self.journey_rows.append(event["row"])
                     self.export.setEnabled(True)
+                elif kind == "shared_audio":
+                    self._shared_audio(event["record"])
                 elif kind == "frame":
                     frame = RelayFrame(**event)
                     self.table.append(frame)
@@ -241,6 +330,7 @@ class RelayMonitor(QWidget):
             self._restore("Failed", detail[-1] if detail else f"Relay exited with code {code}.", "error")
 
     def _restore(self, state, message, kind="hint"):
+        self._stop_listener_output()
         self.host.setEnabled(True)
         self.port.setEnabled(True)
         self.toggle.setEnabled(True)
@@ -263,6 +353,8 @@ class RelayMonitor(QWidget):
                 self._notify("Relay journey exported.")
 
     def shutdown(self):
+        self.listener_timer.stop()
+        self._stop_listener_output()
         if self.process.state() != QProcess.ProcessState.NotRunning:
             self.stopping = True
             self.process.kill()
@@ -275,6 +367,8 @@ class LocalLab(QWidget):
     def __init__(self):
         super().__init__()
         self.queue = queue.Queue()
+        self.audio = queue.Queue()
+        self.playback = Playback(self.audio)
         self.result = None
         self.running = False
         self.bound_to = ""
@@ -371,6 +465,15 @@ class LocalLab(QWidget):
         observation.addWidget(label("Passive relay log", "heading"))
         self.relay_state = label("Actual forwarded frames appear here during the run.", "hint", True)
         observation.addWidget(self.relay_state)
+        passive = QHBoxLayout()
+        passive.addWidget(label("Passive audio demo", "subheading"))
+        passive.addStretch()
+        self.passive_button = action("Play test speech", "small", "play")
+        self.passive_button.clicked.connect(self._toggle_passive)
+        passive.addWidget(self.passive_button)
+        observation.addLayout(passive)
+        self.passive_status = label("M plays a built-in voice sample with its own demo keys.", "hint", True)
+        observation.addWidget(self.passive_status)
         self.frames = FrameTable(compact=True)
         observation.addWidget(self.frames, 1)
         right.addWidget(visible, 1)
@@ -410,6 +513,31 @@ class LocalLab(QWidget):
     def _info(self, message, kind="hint"):
         self.status.setText(message)
         variant(self.status, "look", kind)
+
+    def _passive_idle(self, message, kind="hint"):
+        self.playback.stop()
+        self.passive_button.setText("Play test speech")
+        self.passive_button.setIcon(icon("play", MINT))
+        self.passive_button.setEnabled(True)
+        self.passive_status.setText(message)
+        variant(self.passive_status, "look", kind)
+
+    def _toggle_passive(self):
+        if self.playback.current:
+            self._passive_idle("Test playback stopped.")
+            return
+        self.passive_button.setEnabled(False)
+        self.passive_button.setText("Verifying…")
+        self.passive_status.setText("Verifying the protected speech with demo keys.")
+        variant(self.passive_status, "look", "hint")
+
+        def verify():
+            try:
+                self.queue.put(("passive_ready", open_passive_demo()))
+            except (EOFError, OSError, ValueError, RuntimeError) as error:
+                self.queue.put(("passive_error", str(error)))
+
+        threading.Thread(target=verify, daemon=True).start()
 
     def run_demo(self):
         if self.running:
@@ -452,6 +580,14 @@ class LocalLab(QWidget):
             kind, value = self.queue.get_nowait()
             if kind == "frame":
                 self.frames.append(value)
+            elif kind == "passive_ready":
+                self.passive_button.setText("Stop test speech")
+                self.passive_button.setIcon(icon("stop", MINT))
+                self.passive_button.setEnabled(True)
+                self.passive_status.setText(f"Verified {value.seconds:.1f} s of speech. Playing test audio.")
+                self.playback.start(value)
+            elif kind == "passive_error":
+                self._passive_idle(value, "error")
             elif kind == "relay":
                 self.bound_to = value
                 text = f"M is listening on {value}."
@@ -475,6 +611,14 @@ class LocalLab(QWidget):
                 self.running = False
                 self.run.setEnabled(True)
                 self.run.setText("Run again")
+        while not self.audio.empty():
+            ticket, kind, data = self.audio.get_nowait()
+            if ticket is not self.playback.current:
+                continue
+            if kind == "error":
+                self._passive_idle(f"Playback could not start: {data}", "error")
+            elif kind == "finished":
+                self._passive_idle("Verified test speech played.")
 
     def finish(self, result):
         self.result = result
@@ -519,3 +663,7 @@ class LocalLab(QWidget):
                 self._info(str(error), "error")
             else:
                 self._info("Evidence ZIP contains A, M and B logs, the merged timeline and the summary.")
+
+    def shutdown(self):
+        self.timer.stop()
+        self.playback.stop()

@@ -1,3 +1,23 @@
+A’s live microphone sharing on Windows (2026-12-03, Africa/Cairo)
+Command: python -X utf8 -m unittest -v
+Result: 26 tests passed.
+
+PASS  A enabled sharing in the Studio and authorized M with a separate
+      listener invite. B and M received the same PCM before A stopped.
+PASS  B displayed the sharing notice. Clearing the checkbox stopped the
+      copy to M during the turn, and B continued to receive A’s audio.
+PASS  A’s private turn and B’s outgoing turn reached only the intended
+      endpoint. M’s invite could not open a private voice record.
+
+Local Lab spoken demo on Windows (2026-12-02, Africa/Cairo)
+Command: python -X utf8 -m unittest -v
+Result: 25 tests passed.
+
+PASS  The demo recipient verified the bundled six-second fixture and the
+      simulated speaker received the original PCM byte for byte.
+PASS  An injected verification error was displayed and the speaker driver
+      stayed closed. The native Windows dialog displayed Play test speech.
+
 Live session CSV checks on Windows (2026-12-02, Africa/Cairo)
 Command: python -X utf8 -m unittest -v
 Result: 24 tests passed.

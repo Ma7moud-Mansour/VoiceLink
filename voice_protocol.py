@@ -32,7 +32,9 @@ RECORD_SECONDS = 60
 LIVE_FRAMES = RATE // 10
 LIVE_BYTES = LIVE_FRAMES * 2
 LIVE_START, LIVE_PCM, LIVE_END = b"\x01", b"\x02", b"\x03"
-RECORD_KINDS = (b"V", b"K", b"L")
+LISTENER_PREFIX = b"VLM3"
+SHARE_STARTED, SHARE_ENDED = b"\x01", b"\x00"
+RECORD_KINDS = (b"V", b"K", b"L", b"C")
 OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
                     label=PROTOCOL + b"/wrap")
 
@@ -104,6 +106,11 @@ def validate_live(payload):
         raise ValueError("Invalid live audio record")
 
 
+def validate_share_notice(direction, payload):
+    if direction != b"A" or payload not in (SHARE_STARTED, SHARE_ENDED):
+        raise ValueError("Invalid A sharing notice")
+
+
 @dataclass
 class Session:
     master: bytes = field(repr=False)
@@ -121,6 +128,8 @@ class Session:
             raise ValueError("Frame size outside allowed range")
         if kind == b"L":
             validate_live(payload)
+        elif kind == b"C":
+            validate_share_notice(self.role, payload)
         self.sent += 1
         header = HEADER.pack(MAGIC, self.sid, self.role, kind, self.sent, msgid)
         mac_key = authentication_key(self.master, self.sid, self.role, kind)
@@ -178,6 +187,8 @@ class Session:
             samples(plain)
         elif kind == b"L":
             validate_live(plain)
+        elif kind == b"C":
+            validate_share_notice(direction, plain)
         elif plain != b"verified":
             raise ValueError("Invalid acknowledgement")
         self.received = seq

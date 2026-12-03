@@ -14,6 +14,8 @@ Launch with `./.venv/Scripts/python.exe voicelink.py`.
 
 Open **Local lab → Run rehearsal** to demonstrate the protocol on this computer. Two distinct 60-second WAVs cross a real loopback relay. The log shows M's four forwarded frames, and the endpoints verify both WAV digests and ACKs. In the **Active MITM check**, B rejects an altered synthetic live block and verifies the next authentic block on the same stream. The panel shows the two record fingerprints. **Export evidence** saves the three role logs, the merged timeline and a summary with the integrity check. **Load sample in studio** opens a synthetic note for preview or an endpoint exchange.
 
+In **Local lab → Passive audio demo**, select **Play test speech** on M. The lab enrolls a demo recipient with fresh test keys, encrypts the bundled six-second speech clip and verifies it before playing the recovered PCM through the default output device. This exercise uses its own local session and bundled speech.
+
 Press **F11** for fullscreen, **Ctrl+1/2/3** to switch views, and **Ctrl+R**, **Ctrl+O** or **Ctrl+Enter** in the studio to record, import or send.
 
 ## Run on three Windows laptops
@@ -38,6 +40,14 @@ On A and B, open **Connect endpoint**, choose the corresponding role, enter M's 
 On A, select the microphone and click **Start live**. B should hear A while A is still speaking, with **Receiving live** in B's studio and an increasing **Live frames** count on M. Click **Stop live** or let the one-minute limit end the turn. Repeat from B to A. Use headphones when testing in the same room. The live path plays verified 100 ms PCM blocks as they arrive. Live audio stays out of the saved conversation and note CSVs.
 
 After the two turns, open **Export → Live session CSV…** on A and B. Match their rows using `session_id` and `stream_id`. Each row records the direction, outcome and audio block count. `audio_seconds` is the amount of PCM sent or received. `elapsed_seconds` is local elapsed time for that turn. At the receiver, `speaker_blocks` counts blocks successfully written to the output device.
+
+### Share A’s microphone with M
+
+1. On M, open **Relay monitor** and select **Create listener invite…**. Send the saved `.vli` file to A and keep M’s app open.
+2. Pair A and B normally. On A, check **Share microphone with M** and select the invite.
+3. Start a new live turn on A. M plays A’s shared microphone audio. B displays **A sharing with M** while receiving the turn. A can uncheck sharing at any time during the turn.
+
+A sends separate protected microphone records addressed to the listener invite. The invite has dedicated credentials and expires when M stops listening or closes the app. Reconnecting A starts with sharing off.
 
 ### Voice notes
 

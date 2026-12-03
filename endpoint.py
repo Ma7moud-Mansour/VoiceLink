@@ -13,8 +13,8 @@ from functools import cached_property
 from evidence import LiveTurn, event
 from relay import close_socket
 from voice_protocol import (
-    LIMIT, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE, RECORD_OVERHEAD, RECORD_SECONDS,
-    handshake, make_wav, read_frame, samples, send_frame,
+    LIMIT, LISTENER_PREFIX, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE, RECORD_OVERHEAD,
+    RECORD_SECONDS, SHARE_ENDED, SHARE_STARTED, Session, handshake, make_wav, read_frame, samples, send_frame,
 )
 
 CAPTURE_BYTES = RATE * 2 * RECORD_SECONDS
@@ -178,6 +178,7 @@ class LiveInput:
         sent = 0
         outcome = "stopped"
         overflow = False
+        shared = None
         try:
             import sounddevice
 
@@ -191,15 +192,20 @@ class LiveInput:
                 turn = LiveTurn(self.connection.session.sid, mid, self.connection.role,
                                 self.connection.peer, self.connection.role)
                 self.events.put((self, "started", None))
+                shared = self.connection.begin_live_share(mid)
                 for _ in range(LIVE_BLOCK_LIMIT):
                     if self.stopped.is_set():
                         break
                     pcm, lost = mic.read(LIVE_FRAMES)
                     if self.stopped.is_set():
                         break
-                    self.connection.send_live(mid, LIVE_PCM + bytes(pcm))
+                    block = LIVE_PCM + bytes(pcm)
+                    self.connection.send_live(mid, block)
                     sent += 1
                     overflow |= lost
+                    if shared and not self.connection.send_shared_live(shared, mid, block):
+                        self.connection.send_shared_live(shared, mid, LIVE_END)
+                        shared = None
                 if sent == LIVE_BLOCK_LIMIT:
                     outcome = "limit_reached"
         except Exception as error:
@@ -213,6 +219,8 @@ class LiveInput:
                 else:
                     try:
                         self.connection.send_live(mid, LIVE_END)
+                        if shared:
+                            self.connection.send_shared_live(shared, mid, LIVE_END)
                     except OSError:
                         outcome = "interrupted"
                 report = turn.finish(outcome, sent, sent * LIVE_FRAMES / RATE)
@@ -223,9 +231,9 @@ class LiveInput:
 
 
 class LiveOutput:
-    def __init__(self, connection, mid, events, device_lock):
+    def __init__(self, sid, sender, receiver, mid, events, device_lock):
         self.mid = mid
-        self.turn = LiveTurn(connection.session.sid, mid, connection.peer, connection.role, connection.role)
+        self.turn = LiveTurn(sid, mid, sender, receiver, receiver)
         self.events = events
         self.device_lock = device_lock
         self.blocks = queue.Queue(maxsize=8)
@@ -318,6 +326,8 @@ class EndpointConnection:
         self.cancelled = threading.Event()
         self._socket_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._invite_lock = threading.Lock()
+        self._listener_invite = None
 
     def start(self):
         threading.Thread(target=self._listen, daemon=True).start()
@@ -355,6 +365,8 @@ class EndpointConnection:
                     self._send(b"K", mid, b"verified")
                 elif kind == b"L":
                     self._emit("live", mid, body)
+                elif kind == b"C":
+                    self._emit("share_notice", mid, body)
                 else:
                     row = event(self.session.sid, mid, self.role, self.role, "ack verified",
                                 frame_bytes=len(record) + 4)
@@ -370,12 +382,49 @@ class EndpointConnection:
 
     def _send(self, kind, mid, payload):
         with self._write_lock:
+            return self._send_record(kind, mid, payload)
+
+    def _send_record(self, kind, mid, payload):
+        sock = self.socket
+        if sock is None or self.cancelled.is_set():
+            raise ConnectionError("The connection closed before the record was sent.")
+        record, stats = self.session.seal(kind, mid, payload)
+        send_frame(sock, record)
+        return len(record), stats
+
+    def set_listener_invite(self, invite):
+        if self.role != "A":
+            raise ValueError("Choose the listener on endpoint A.")
+        if invite and invite.key == self._key:
+            raise ValueError("Use a distinct listener invite and endpoint key.")
+        with self._invite_lock:
+            self._listener_invite = invite
+
+    def begin_live_share(self, mid):
+        with self._invite_lock:
+            invite = self._listener_invite
+        if self.role != "A" or invite is None:
+            return None
+        shared = invite, Session(invite.key, os.urandom(16), b"A", self.session.private_key, invite.public_key)
+        return shared if self.send_shared_live(shared, mid, LIVE_START) else None
+
+    def send_shared_live(self, shared, mid, body):
+        if self.role != "A":
+            return False
+        invite, session = shared
+        with self._write_lock:
+            if body != LIVE_END:
+                with self._invite_lock:
+                    if self._listener_invite is not invite:
+                        return False
             sock = self.socket
             if sock is None or self.cancelled.is_set():
-                raise ConnectionError("The connection closed before the record was sent.")
-            record, stats = self.session.seal(kind, mid, payload)
-            send_frame(sock, record)
-            return len(record), stats
+                raise ConnectionError("The connection closed before shared audio could be sent.")
+            record, _ = session.seal(b"L", mid, body)
+            if body in (LIVE_START, LIVE_END):
+                self._send_record(b"C", mid, SHARE_STARTED if body == LIVE_START else SHARE_ENDED)
+            send_frame(sock, LISTENER_PREFIX + record)
+            return True
 
     def send(self, mid, clip):
         def run():

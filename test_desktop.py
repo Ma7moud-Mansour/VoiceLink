@@ -183,6 +183,30 @@ class DesktopTests(unittest.TestCase):
             self.assertIn(integrity.forwarded_digest, summary)
             self.assertIn("recovered the next authentic PCM block", summary)
 
+    def test_local_lab_plays_verified_demo_speech(self):
+        import sounddevice
+        from voice_protocol import Session, samples
+
+        window = self.window()
+        window.nav.button(2).click()
+        expected = samples(Path(__file__).with_name("assets").joinpath("passive_demo.wav").read_bytes())
+        played = bytearray()
+        with patch.object(sounddevice, "RawOutputStream") as driver:
+            driver.return_value.__enter__.return_value.write.side_effect = played.extend
+            window.lab.passive_button.click()
+            self.wait_for(lambda: window.lab.passive_status.text() == "Verified test speech played.",
+                          "The passive demo did not play its verified speech")
+            self.assertEqual(played, expected)
+            self.assertGreater(len(played), 32000)
+            self.assertTrue(window.lab.passive_button.isEnabled())
+
+            driver.reset_mock()
+            with patch.object(Session, "open", side_effect=ValueError("Rejected demo record")):
+                window.lab.passive_button.click()
+                self.wait_for(lambda: window.lab.passive_status.text() == "Rejected demo record",
+                              "The passive demo did not show the verification error")
+                driver.assert_not_called()
+
     def test_live_microphone_reaches_peer_before_sender_stops_in_both_directions(self):
         import sounddevice
         from evidence import LIVE_FIELDS
@@ -259,6 +283,92 @@ class DesktopTests(unittest.TestCase):
             exports[role] = [(row["session_id"], row["stream_id"]) for row in rows]
         self.assertEqual(exports["A"], exports["B"])
 
+    def test_only_a_can_share_its_live_microphone_with_m(self):
+        from dataclasses import replace
+
+        import sounddevice
+        from studio import Settings
+        from voice_protocol import LIVE_BYTES, LIVE_START
+
+        a, b, m = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port = address.getsockname()[1]
+        m.nav.button(1).click()
+        m.relay.port.setValue(port)
+        m.relay.toggle.click()
+        self.wait_for(lambda: m.relay.state.text() == "Listening", "M did not start")
+        key = os.urandom(32)
+        a.studio.connect_endpoint(Settings(port=port, role="A"), key)
+        b.studio.connect_endpoint(Settings(port=port, role="B"), key)
+        self.wait_for(lambda: a.studio.paired and b.studio.paired, "Endpoints did not pair")
+        self.assertTrue(a.studio.share_checkbox.isVisible())
+        self.assertFalse(a.studio.share_checkbox.isChecked())
+        self.assertFalse(b.studio.share_checkbox.isVisible())
+
+        invite = self.folder / "listen.vli"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(invite), "")):
+            m.relay.listener_button.click()
+        self.wait_for(lambda: m.relay.invited_listener, "M did not create a listener invite")
+        private_session = replace(a.studio.connection.session)
+        private_frame, _ = private_session.seal(b"L", os.urandom(16), LIVE_START)
+        with self.assertRaises(ValueError):
+            m.relay.invited_listener.open(private_frame)
+
+        def speak(sender, receiver, marker, shared=False):
+            pcm = marker * (LIVE_BYTES // 2)
+            later = b"\x19\x81" * (LIVE_BYTES // 2)
+            advance, release = threading.Event(), threading.Event()
+            reads = 0
+            played = []
+
+            def capture(_frames):
+                nonlocal reads
+                reads += 1
+                if reads == 1:
+                    return pcm, False
+                if reads == 2 and shared:
+                    advance.wait()
+                    return later, False
+                release.wait()
+                return pcm, False
+
+            with (patch.object(sounddevice, "RawInputStream") as mic,
+                  patch.object(sounddevice, "RawOutputStream") as speaker,
+                  patch.object(m.relay, "_shared_audio", wraps=m.relay._shared_audio) as listener):
+                mic.return_value.__enter__.return_value.read.side_effect = capture
+                speaker.return_value.__enter__.return_value.write.side_effect = lambda block: played.append(bytes(block))
+                sender.studio.live_button.click()
+                try:
+                    outputs = 2 if shared else 1
+                    self.wait_for(lambda: len(played) >= outputs and sender.studio.live_state.text() == "Sending live",
+                                  "The live block did not reach its intended speakers")
+                    self.assertEqual(played, [pcm] * outputs)
+                    self.assertEqual(receiver.studio.share_notice.isVisible(), shared)
+                    if shared:
+                        self.assertEqual(m.relay.listener_status.text(), "Listening to A")
+                        sender.studio.share_checkbox.click()
+                        advance.set()
+                        self.wait_for(lambda: later in played and m.relay.listener_output is None
+                                      and not receiver.studio.share_notice.isVisible(),
+                                      "Turning sharing off did not stop M during the live turn")
+                        self.assertEqual(played, [pcm, pcm, later])
+                finally:
+                    if sender.studio.live_input:
+                        sender.studio.live_input.stop()
+                    advance.set()
+                    release.set()
+                self.wait_for(lambda: sender.studio.live_input is None and receiver.studio.live_output is None,
+                              "The live turn did not end")
+                self.assertEqual(listener.call_count, 3 if shared else 0)
+
+        speak(a, b, b"\x01\x10")
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(invite), "")):
+            a.studio.share_checkbox.click()
+        self.assertTrue(a.studio.share_checkbox.isChecked())
+        speak(b, a, b"\x01\x20")
+        speak(a, b, b"\x01\x30", shared=True)
+
     def test_live_microphone_ends_after_one_minute_of_samples(self):
         import queue
         from types import SimpleNamespace
@@ -270,6 +380,7 @@ class DesktopTests(unittest.TestCase):
         from voice_protocol import LIVE_BYTES, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE
 
         connection = Mock(cancelled=threading.Event(), session=SimpleNamespace(sid=bytes(16)), role="A", peer="B")
+        connection.begin_live_share.return_value = None
         events = queue.Queue()
         worker = LiveInput(connection, None, events)
         with patch.object(sounddevice, "RawInputStream") as mic:

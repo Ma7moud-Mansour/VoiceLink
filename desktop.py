@@ -154,6 +154,7 @@ class VoiceLinkWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.studio.shutdown()
+        self.lab.shutdown()
         self.relay.shutdown()
         super().closeEvent(event)
 

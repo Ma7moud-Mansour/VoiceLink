@@ -1,6 +1,6 @@
 # CS401 evidence and discussion checklist
 
-This checklist follows the official Fall 2026 CS401 cryptography rubric, pages 1–3, and the 1 December course email. VoiceLink v3 uses AES, RSA and HMAC for notes and live audio. The 24 automated Windows tests passed on 2 December 2026. Physical acceptance and submission evidence remain open. [IEEE conference template](https://www.overleaf.com/latex/templates/ieee-conference-template/grfzhhncsfqn)
+This checklist follows the official Fall 2026 CS401 cryptography rubric, pages 1–3, and the 1 December course email. VoiceLink v3 uses AES, RSA and HMAC for notes and live audio. The 26 automated Windows tests passed on 3 December 2026. Physical acceptance and submission evidence remain open. [IEEE conference template](https://www.overleaf.com/latex/templates/ieee-conference-template/grfzhhncsfqn)
 
 | Criterion | Marks | Evidence / expected observation | Status |
 |---|---:|---|---|
@@ -10,7 +10,7 @@ This checklist follows the official Fall 2026 CS401 cryptography rubric, pages 1
 | Unit tests | 1 | More than five unit cases, including HMAC-first rejection, RSA recipient-key checks, GCM header authentication, replay and WAV validation | Automated |
 | Integration tests | 2 | Two-way verified WAV and ACK through M. Simulated mic and speaker verify matching live PCM before each sender stops | Automated |
 | Three-laptop UAT | 1 | Live speech from A through M to B and from B through M to A, approximately 60 s per turn. Export **Live session CSV…** on A and B and match rows by session and stream ID | Pending |
-| Passive analysis | 2 | M displays direction, frame size, timestamps and ciphertext. The email also calls for intelligible passive playback | Relay observation implemented / passive playback pending course clarification |
+| Passive analysis | 2 | Relay monitor shows direction, frame size, timestamps and ciphertext. Local Lab plays verified test speech. A separately controls a live listening feature for its own microphone | Relay observation and isolated playback verified / course approval of the demonstration format pending |
 | Active analysis | 4 | Local lab verifies that B discards one altered synthetic live block and accepts the next authentic PCM block. The record fingerprints differ | Integrity demonstration verified / required audible modification and sender voice behavior pending course clarification |
 | Presentation | 2 | Ten slides with the live GUI, cryptographic equations, animated route, editable cost chart and test results | Complete institutional email and verified physical results before submitting |
 | IEEE article | 2 | Editable IEEE-format article with math, architecture, two GUI views, a benchmark chart and results tables | Complete author details and physical results before submitting |

@@ -13,13 +13,33 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from endpoint import RATE
+from endpoint import RATE, Clip
 from evidence import combine, event, write_csv
 from relay import RelayFrame, accept_pair, serve_pair
 from voice_protocol import (
     HEADER, LIVE_BYTES, LIVE_END, LIVE_PCM, LIVE_START, NONCE_BYTES, RSA_BYTES,
     handshake, make_wav, read_frame, send_frame,
 )
+
+
+def open_passive_demo():
+    """Verify the bundled spoken fixture as its explicitly enrolled demo recipient."""
+    fixture = Path(__file__).with_name("assets") / "passive_demo.wav"
+    source = Clip.from_file(fixture)
+    demo_key = os.urandom(32)
+    mid = os.urandom(16)
+    left, right = socket.socketpair()
+    with left, right, ThreadPoolExecutor(max_workers=2) as workers:
+        left.settimeout(5)
+        right.settimeout(5)
+        pending = workers.submit(handshake, left, b"A", demo_key)
+        demo_listener = handshake(right, b"B", demo_key)
+        sender = pending.result(timeout=5)
+        record, _ = sender.seal(b"V", mid, source.wav)
+        kind, received_id, wav, _ = demo_listener.open(record)
+    if (kind, received_id, wav) != (b"V", mid, source.wav):
+        raise RuntimeError("The verified demo audio did not match the spoken fixture.")
+    return Clip.from_wav(wav)
 
 
 @lru_cache(maxsize=2)

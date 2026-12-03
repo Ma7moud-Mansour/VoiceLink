@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from evidence import FIELDS, event
 from voice_protocol import (
-    GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, MAGIC, NONCE_BYTES,
+    GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, LISTENER_PREFIX, LIVE_BYTES, MAGIC, NONCE_BYTES,
     RECORD_OVERHEAD, RSA_BYTES, read_frame, send_frame,
 )
 
@@ -32,22 +32,28 @@ class RelayFrame:
     tail: str
 
 
-def serve_pair(left, right, observe=print, evidence=None, on_frame=None):
+def serve_pair(left, right, observe=print, evidence=None, on_frame=None, on_shared=None):
     observer_lock = threading.Lock()
 
     def forward(source, destination, role, peer):
         try:
             while True:
                 data = read_frame(source)
+                if data.startswith(LISTENER_PREFIX):
+                    record = data[len(LISTENER_PREFIX):]
+                    if role == "A" and on_shared and RECORD_OVERHEAD < len(record) <= RECORD_OVERHEAD + LIVE_BYTES + 1:
+                        with observer_lock:
+                            on_shared(record)
+                    continue
                 send_frame(destination, data)
                 row = None
                 label = "Unknown"
                 tail = ""
                 if len(data) >= RECORD_OVERHEAD:
                     magic, sid, sender, kind, _, mid = HEADER.unpack_from(data)
-                    if magic == MAGIC and sender == role.encode() and kind in (b"V", b"K", b"L"):
-                        label = {b"V": "Voice", b"K": "ACK", b"L": "Live"}[kind]
-                        if kind != b"L":
+                    if magic == MAGIC and sender == role.encode() and kind in (b"V", b"K", b"L", b"C"):
+                        label = {b"V": "Voice", b"K": "ACK", b"L": "Live", b"C": "Share notice"}[kind]
+                        if kind in (b"V", b"K"):
                             row = event(sid, mid, role if kind == b"V" else peer, "M",
                                         "voice forwarded" if kind == b"V" else "ack forwarded",
                                         frame_bytes=len(data) + 4)
@@ -132,6 +138,7 @@ def accept_pair(server, pairing_timeout=30, stop=None):
 
 
 if __name__ == "__main__":
+    import base64
     import csv
     import json
     from contextlib import ExitStack
@@ -166,8 +173,13 @@ if __name__ == "__main__":
 
             def on_frame(frame):
                 print(json.dumps({"type": "frame", **asdict(frame)}), flush=True)
+
+            def on_shared(record):
+                protected = base64.b64encode(record).decode("ascii")
+                print(json.dumps({"type": "shared_audio", "record": protected}), flush=True)
         else:
             on_frame = None
+            on_shared = None
             observer = lambda line: print(line, flush=True)
             print(f"Listening on {args.host}:{args.port}. Waiting for both laptops.", flush=True)
         while True:
@@ -175,6 +187,6 @@ if __name__ == "__main__":
             if args.json:
                 print(json.dumps({"type": "paired"}), flush=True)
             serve_pair(*peers, observe=observer, evidence=record if writer or args.json else None,
-                       on_frame=on_frame)
+                       on_frame=on_frame, on_shared=on_shared)
             if args.json:
                 print(json.dumps({"type": "unpaired"}), flush=True)

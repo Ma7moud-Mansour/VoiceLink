@@ -1,5 +1,7 @@
 __pycache__/
 .venv/
 *.key
+*.vli
 *.wav
+!/assets/passive_demo.wav
 *.pyc

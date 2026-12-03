@@ -7,10 +7,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIntValidator, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QProgressBar, QScrollArea,
     QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
@@ -23,7 +23,8 @@ from endpoint import (
     Capture, Clip, EndpointConnection, LiveInput, LiveOutput, Playback, create_key, measure_peaks, read_key,
 )
 from evidence import write_csv, write_live_csv
-from voice_protocol import LAYERS, LIVE_END, LIVE_PCM, LIVE_START, RECORD_SECONDS
+from listener import ListenerInvite
+from voice_protocol import LAYERS, LIVE_END, LIVE_PCM, LIVE_START, RECORD_SECONDS, SHARE_STARTED
 
 OUTCOME = {
     "Sending": "warm", "Awaiting ACK": "warm", "Delivered": "good",
@@ -397,6 +398,7 @@ class Studio(QWidget):
         self.play_target = None
         self.live_input = self.live_output = None
         self.live_sending = False
+        self.shared_mid = None
         self.clip = self.capture = None
         self.capture_started = 0
         self.outgoing = {}
@@ -481,10 +483,15 @@ class Studio(QWidget):
         tools.addWidget(self.notice, 1)
         body.addLayout(tools)
         live = QHBoxLayout()
-        live.addWidget(label("Live voice", "subheading"))
         self.live_state = badge("Offline")
         live.addWidget(self.live_state)
         live.addStretch()
+        self.share_checkbox = QCheckBox("Share microphone with M")
+        self.share_checkbox.setToolTip("Let M hear this endpoint’s microphone during a live turn.")
+        self.share_checkbox.toggled.connect(self._toggle_live_share)
+        live.addWidget(self.share_checkbox)
+        self.share_notice = badge("A sharing with M", "accent")
+        live.addWidget(self.share_notice)
         self.live_button = action("Start live", "primary", "record")
         self.live_button.setToolTip("Stream the selected microphone to the peer for up to one minute.")
         self.live_button.clicked.connect(self.toggle_live)
@@ -583,6 +590,9 @@ class Studio(QWidget):
                     self._update_row(note, item)
         self.connection = None
         self.paired = self.sending = False
+        self.shared_mid = None
+        with QSignalBlocker(self.share_checkbox):
+            self.share_checkbox.setChecked(False)
         if self.live_input:
             self.live_input.stop()
         if self.live_output:
@@ -728,6 +738,35 @@ class Studio(QWidget):
             state, tone = "Ready", "neutral"
         if self.live_state.text() != state:
             set_badge(self.live_state, state, tone)
+        is_a = self.settings.role == "A"
+        self.share_checkbox.setVisible(is_a)
+        self.share_checkbox.setEnabled(self.paired and is_a and (not capture or self.share_checkbox.isChecked()))
+        self.share_notice.setVisible(self.paired and not is_a and self.live_output is not None
+                                     and self.live_output.mid == self.shared_mid)
+
+    def _toggle_live_share(self, checked):
+        source = self.connection
+        if source is None or not self.paired or source.role != "A":
+            return
+        if checked:
+            path, _ = QFileDialog.getOpenFileName(self, "Choose M’s listener invite", "", "VoiceLink invite (*.vli)")
+            if not path or source is not self.connection:
+                with QSignalBlocker(self.share_checkbox):
+                    self.share_checkbox.setChecked(False)
+                return
+            try:
+                invite = ListenerInvite.from_file(path)
+                source.set_listener_invite(invite)
+            except (OSError, ValueError) as error:
+                self.notify(str(error), "error")
+                with QSignalBlocker(self.share_checkbox):
+                    self.share_checkbox.setChecked(False)
+                return
+            self.notify("Your next live turn will also send microphone audio to M.")
+        else:
+            source.set_listener_invite(None)
+            self.notify("Microphone sharing with M is off.")
+        self._refresh_live_controls()
 
     def toggle_live(self):
         if not self.live_button.isEnabled():
@@ -743,10 +782,12 @@ class Studio(QWidget):
 
     def _receive_live(self, source, mid, body):
         if body == LIVE_START:
+            self.shared_mid = None
             if self.live_output:
                 self.live_output.stop()
             self._stop_playback()
-            self.live_output = LiveOutput(source, mid, self.audio, self.playback.device_lock)
+            self.live_output = LiveOutput(source.session.sid, source.peer, source.role,
+                                          mid, self.audio, self.playback.device_lock)
             self.live_output.start()
             self.state_changed.emit("Peer authenticated", "good", source.role)
             self._refresh_controls()
@@ -897,6 +938,11 @@ class Studio(QWidget):
                                    stages=stages, record_bytes=size))
         elif kind == "live":
             self._receive_live(source, *data)
+        elif kind == "share_notice":
+            mid, body = data
+            if self.live_output is not None and self.live_output.mid == mid:
+                self.shared_mid = mid if body == SHARE_STARTED else None
+                self._refresh_live_controls()
         elif kind == "rejected":
             if not self.live_output:
                 self._append_note(Note(source.peer, False, "Rejected", None, reason=data[0]), select=True)
