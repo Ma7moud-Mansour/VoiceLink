@@ -1,5 +1,5 @@
 # VoiceLink
-A native desktop app for encrypted live voice and voice notes in CS401. **Voice studio** streams or records microphone audio, **Relay monitor** runs the keyless TCP relay, and **Local lab** rehearses the protocol with synthetic audio.
+A native desktop app for encrypted live voice and voice notes in CS401. **Voice studio** streams or records microphone audio, **Relay monitor** runs the TCP relay with **Passive MITM** and **Active MITM** analysis tools, and **Local lab** rehearses the protocol with synthetic audio.
 
 ## Install and start
 
@@ -53,6 +53,21 @@ A sends separate protected microphone records addressed to the listener invite. 
 
 Record up to a minute or open a mono 16 kHz 16-bit PCM WAV. **Send note** encrypts the draft. Select a conversation row to inspect the measured layer timings, byte counts, digest and receipt in **Voice Journey**. **Delivered** means the sender verified the receiver's acknowledgement of the audio bytes. Reconnect both endpoints after a disconnection.
 
+### Passive MITM (silent eavesdrop on M)
+
+**Relay monitor** includes a **Passive MITM** tab that intercepts traffic between A and B silently without any checkbox on A or notification on B. It works for both live voice and voice notes:
+
+1. **Keyless mode (confidentiality proof)**: Start M with no key loaded. M captures frame metadata, RSA-3072 / AES-GCM / HMAC-256 hex previews and ciphertext Shannon entropy (~7.94–7.99 bits/byte). Clicking **Listen (Noise)** plays attenuated raw ciphertext as unintelligible static noise. Clicking **Decrypt** runs a real verification attempt with an attacker RSA key, fails at HMAC-SHA256 and RSA-3072-OAEP, and reports **Confidentiality held**.
+2. **Compromised pre-shared key mode (noise → clear voice)**: Before clicking **Start relay**, click **Load key…** on M and select the leaked `endpoint.key` (or run `relay.py --mitm-key endpoint.key`). M transparently proxies the RSA-3072 handshake between A and B without alerting either endpoint. Click **Listen (Noise)** first to hear raw ciphertext static while A speaks or sends a note, then click **Decrypt** to run HMAC-SHA256, RSA-3072-OAEP and AES-256-GCM decryption and switch immediately from static noise to clear recovered audio. Click **Back to noise** to toggle back at any time.
+
+### Active MITM (in-transit modification on M)
+
+Switch to the **Active MITM** tab in **Relay monitor** to modify A → B audio in transit, compare `From A` vs `Sent to B` SHA-256 fingerprints, and arm/disarm attacks live without restarting the relay:
+
+1. **Tamper ciphertext (HMAC check)** *(works keyless)*: Select this mode and click **Arm active attack**. M flips one ciphertext byte in transit. B rejects the altered voice note or live block immediately at the **HMAC-SHA256** check (`Integrity verification failed`) and releases no corrupted audio.
+2. **Splice / Cut sender voice** *(compromised key loaded)*: Set the **Cut** start and end window in seconds (for example `0.00 s` to `1.50 s`) and click **Arm active attack**. M removes that time slice from A's decrypted voice note (or live turn window) and re-seals the modified audio to B in A's own voice. B verifies the spliced message with a different WAV SHA-256 while A receives a valid ACK.
+3. **Replace with sender WAV** *(compromised key loaded)*: Click **Choose WAV…** to select a mono 16 kHz WAV recorded in A's voice and click **Arm active attack**. M substitutes A's outgoing voice notes and live PCM blocks in real time with the selected WAV and re-seals them to B.
+
 ## Reproduce the checks
 Run the following with the project Python interpreter:
 
@@ -61,7 +76,7 @@ python -m unittest -v
 python benchmark.py
 ```
 
-The integration tests exercise two 60-second WAV notes and live audio through a real TCP relay. Simulated microphone and speaker devices verify that matching live PCM reaches the receiver before the sender stops, in both directions. The benchmark writes ten repetitions and per-stage timings to `cost_lens.csv`. Per-stage timings exclude RSA key-pair generation, session MAC-key derivation and TCP transport. [Windows test results](test_results.txt)
+The automated suite runs 28 tests (18 protocol unit tests in `test_voicelink.py` and 10 Qt desktop and MITM integration tests in `test_desktop.py`). The integration tests verify two-way 60-second WAV notes, bidirectional live PCM streaming with simulated microphone/speaker devices, keyless and compromised-PSK silent Passive MITM (noise before decryption, clear audio after decryption, zero alerts on A/B), and all three Active MITM modes (ciphertext tampering rejected by HMAC-SHA256, sender voice splicing, and live/note WAV replacement). The benchmark writes ten repetitions and per-stage timings to `cost_lens.csv`. Per-stage timings exclude RSA key-pair generation, session MAC-key derivation and TCP transport. [Windows test results](test_results.txt)
 
 The Local Lab integrity check uses the production record verifier. The unchanged control opens successfully. B rejects the altered ciphertext, keeps its receive sequence unchanged and opens the following authentic live block. The physical three-laptop audio run and the course staff's attack-demo clarifications are pending. [Acceptance sheet](ACCEPTANCE.md)
 

@@ -439,3 +439,238 @@ class DesktopTests(unittest.TestCase):
             window.studio.preview.click()
             self.wait_for(lambda: window.studio.play_target is None, "Preview did not finish")
         self.assertEqual(played, pcm)
+
+    def test_silent_passive_mitm_hears_noise_first_then_decrypts_without_consent(self):
+        import sounddevice
+        from endpoint import create_key, read_key
+        from lab import synthetic_wav
+        from studio import Settings
+        from voice_protocol import LIVE_BYTES, samples
+
+        key_path = self.folder / "endpoint.key"
+        create_key(key_path)
+        key = read_key(key_path)
+
+        # Part 1: Keyless silent MITM -> only noise, Decrypt fails (Confidentiality held)
+        a1, b1, m1 = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port1 = address.getsockname()[1]
+        m1.nav.button(1).click()
+        m1.relay.port.setValue(port1)
+        m1.relay.toggle.click()
+        self.wait_for(lambda: m1.relay.state.text() == "Listening", "Keyless M did not start")
+        a1.studio.connect_endpoint(Settings(port=port1, role="A"), key)
+        b1.studio.connect_endpoint(Settings(port=port1, role="B"), key)
+        self.wait_for(lambda: a1.studio.paired and b1.studio.paired, "Endpoints did not pair on keyless M")
+
+        wav_a = synthetic_wav("A")
+        wav_file = self.folder / "a_note.wav"
+        wav_file.write_bytes(wav_a)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(wav_file), "")):
+            a1.studio.open_button.click()
+        a1.studio.send_button.click()
+        self.wait_for(lambda: m1.relay.last_noise_clip is not None, "Keyless M did not intercept voice note")
+        self.assertIsNone(m1.relay.last_plain_clip)
+        self.assertGreater(m1.relay.last_intercept["entropy"], 7.5)
+        self.assertFalse(a1.studio.share_checkbox.isChecked())
+        self.assertFalse(b1.studio.share_notice.isVisible())
+        m1.relay.mitm_decrypt_button.click()
+        self.assertFalse(m1.relay.mitm_decrypted)
+        self.assertEqual(m1.relay.mitm_badge.text(), "Confidentiality held")
+        self.assertIn("FAILED", m1.relay.mitm_stage_label.text())
+
+        # Part 2: Compromised-PSK silent MITM -> noise first, then Decrypt -> clear live audio & WAV, zero notice to A/B
+        a2, b2, m2 = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port2 = address.getsockname()[1]
+        m2.nav.button(1).click()
+        m2.relay.set_mitm_key(key_path)
+        m2.relay.port.setValue(port2)
+        m2.relay.toggle.click()
+        self.wait_for(lambda: m2.relay.state.text() == "Listening", "Compromised M did not start")
+        a2.studio.connect_endpoint(Settings(port=port2, role="A"), key)
+        b2.studio.connect_endpoint(Settings(port=port2, role="B"), key)
+        self.wait_for(lambda: a2.studio.paired and b2.studio.paired and m2.relay.mitm_mode == "compromised",
+                      "Silent MITM handshake did not pair transparently")
+
+        # Turn on M's passive speaker BEFORE decrypting -> hears static noise first
+        m2.relay.mitm_listen_button.click()
+        self.assertTrue(m2.relay.mitm_listening)
+        self.assertFalse(m2.relay.mitm_decrypted)
+
+        block_1 = b"\x31\x12" * (LIVE_BYTES // 2)
+        block_2 = b"\x55\x24" * (LIVE_BYTES // 2)
+        advance, release = threading.Event(), threading.Event()
+        self.addCleanup(advance.set)
+        self.addCleanup(release.set)
+        reads = [0]
+        played_blocks = []
+
+        def fake_mic(_frames):
+            reads[0] += 1
+            if reads[0] == 1:
+                return block_1, False
+            if reads[0] == 2:
+                advance.wait()
+                return block_2, False
+            release.wait()
+            return block_2, False
+
+        with (patch.object(sounddevice, "RawInputStream") as mic,
+              patch.object(sounddevice, "RawOutputStream") as speaker):
+            mic.return_value.__enter__.return_value.read.side_effect = fake_mic
+            speaker.return_value.__enter__.return_value.write.side_effect = lambda pcm: played_blocks.append(bytes(pcm))
+            a2.studio.live_button.click()
+            try:
+                # Both B (clear block_1) and M (noise != block_1) receive audio while A & B have no consent/notice
+                self.wait_for(lambda: len(played_blocks) >= 2 and m2.relay.last_intercept is not None,
+                              "Initial encrypted live block did not play on B and M")
+                self.assertIn(block_1, played_blocks)
+                noise_blocks = [blk for blk in played_blocks if blk != block_1]
+                self.assertTrue(noise_blocks, "M should hear raw ciphertext noise before decrypting")
+                self.assertFalse(a2.studio.share_checkbox.isChecked())
+                self.assertFalse(b2.studio.share_notice.isVisible())
+
+                # Now click Decrypt on M mid-stream -> next block plays clear plaintext on BOTH B and M!
+                m2.relay.mitm_decrypt_button.click()
+                self.assertTrue(m2.relay.mitm_decrypted)
+                self.assertEqual(m2.relay.mitm_badge.text(), "Decrypted (Clear)")
+                advance.set()
+                self.wait_for(lambda: played_blocks.count(block_2) >= 2,
+                              "Decrypted live block did not reach both B and M as clear PCM")
+                self.assertFalse(b2.studio.share_notice.isVisible())
+                a2.studio.live_button.click()
+            finally:
+                release.set()
+            self.wait_for(lambda: a2.studio.live_input is None and b2.studio.live_output is None,
+                          "Live stream did not close cleanly")
+
+        # Voice note also delivers normally to B with ACK to A, while M recovers exact WAV
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(wav_file), "")):
+            a2.studio.open_button.click()
+        a2.studio.send_button.click()
+        self.wait_for(
+            lambda: any(n.status == "Delivered" for n in a2.studio.notes)
+            and any(n.status == "Verified" for n in b2.studio.notes)
+            and m2.relay.last_plain_clip is not None,
+            "Voice note did not complete end-to-end through silent MITM",
+        )
+        self.assertEqual(m2.relay.last_plain_clip.wav, wav_a)
+        self.assertNotEqual(samples(m2.relay.last_noise_clip.wav), samples(wav_a)[:len(samples(m2.relay.last_noise_clip.wav))])
+
+    def test_active_mitm_tamper_splice_and_replace(self):
+        import sounddevice
+        from endpoint import create_key, read_key
+        from lab import synthetic_wav
+        from studio import Settings
+        from voice_protocol import LIVE_BYTES, RATE, samples
+
+        key_path = self.folder / "endpoint.key"
+        create_key(key_path)
+        key = read_key(key_path)
+        wav_a = synthetic_wav("A")
+        wav_a_path = self.folder / "sender_a.wav"
+        wav_a_path.write_bytes(wav_a)
+        replace_wav = Path(__file__).with_name("assets").joinpath("passive_demo.wav")
+        replace_bytes = replace_wav.read_bytes()
+        replace_pcm = samples(replace_bytes)
+
+        # 1. Keyless Tamper ciphertext -> B rejects at HMAC-SHA256
+        a1, b1, m1 = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port1 = address.getsockname()[1]
+        m1.nav.button(1).click()
+        m1.relay.active_tab_button.click()
+        m1.relay.active_mode.setCurrentIndex(0)  # tamper
+        m1.relay.active_arm_button.click()
+        m1.relay.port.setValue(port1)
+        m1.relay.toggle.click()
+        self.wait_for(lambda: m1.relay.state.text() == "Listening", "Tamper M did not start")
+        a1.studio.connect_endpoint(Settings(port=port1, role="A"), key)
+        b1.studio.connect_endpoint(Settings(port=port1, role="B"), key)
+        self.wait_for(lambda: a1.studio.paired and b1.studio.paired, "Tamper pair failed")
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(wav_a_path), "")):
+            a1.studio.open_button.click()
+        a1.studio.send_button.click()
+        self.wait_for(
+            lambda: any(n.status == "Rejected" for n in b1.studio.notes) and m1.relay.active_modified_count == 1,
+            "B did not reject tampered voice note",
+        )
+        rejected = next(n for n in b1.studio.notes if n.status == "Rejected")
+        self.assertIsNone(rejected.clip)
+        self.assertIn("Integrity", rejected.reason)
+        self.assertNotEqual(m1.relay.last_active_event["orig_sha256"], m1.relay.last_active_event["mod_sha256"])
+
+        # 2. Compromised-PSK Splice (cut 0s-10s from 60s sender WAV) & Replace (Voice Note + Live Voice)
+        a2, b2, m2 = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port2 = address.getsockname()[1]
+        m2.nav.button(1).click()
+        m2.relay.set_mitm_key(key_path)
+        m2.relay.active_tab_button.click()
+        m2.relay.active_mode.setCurrentIndex(1)  # splice
+        m2.relay.cut_start.setValue(0.0)
+        m2.relay.cut_end.setValue(10.0)
+        m2.relay.active_arm_button.click()
+        m2.relay.port.setValue(port2)
+        m2.relay.toggle.click()
+        self.wait_for(lambda: m2.relay.state.text() == "Listening", "Active M did not start")
+        a2.studio.connect_endpoint(Settings(port=port2, role="A"), key)
+        b2.studio.connect_endpoint(Settings(port=port2, role="B"), key)
+        self.wait_for(lambda: a2.studio.paired and b2.studio.paired and m2.relay.mitm_mode == "compromised",
+                      "Active MITM pair failed")
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(wav_a_path), "")):
+            a2.studio.open_button.click()
+        a2.studio.send_button.click()
+        self.wait_for(
+            lambda: len(b2.studio.notes) == 1 and b2.studio.notes[0].status == "Verified"
+            and any(n.status == "Delivered" for n in a2.studio.notes),
+            "Spliced voice note was not verified at B",
+        )
+        spliced_note = b2.studio.notes[0]
+        self.assertAlmostEqual(spliced_note.clip.seconds, 50.0, places=1)
+        self.assertEqual(samples(spliced_note.clip.wav), samples(wav_a)[10 * RATE * 2:])
+        self.assertNotEqual(spliced_note.clip.digest, a2.studio.notes[0].clip.digest)
+
+        # Switch live to Replace mode with replacement WAV
+        m2.relay.active_mode.setCurrentIndex(2)  # replace
+        m2.relay.set_active_replace_wav(replace_wav)
+        time.sleep(0.1)
+        a2.studio.send_button.click()
+        self.wait_for(lambda: len(b2.studio.notes) == 2 and b2.studio.notes[1].status == "Verified",
+                      "Replaced voice note was not verified at B")
+        self.assertEqual(b2.studio.notes[1].clip.wav, replace_bytes)
+
+        # Live Voice Replace: A speaks block_a -> B plays replace_pcm[:LIVE_BYTES] in real time!
+        block_a = b"\x11\x22" * (LIVE_BYTES // 2)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        reads = [0]
+        played_at_b = []
+
+        def fake_mic(_frames):
+            reads[0] += 1
+            if reads[0] > 2:
+                release.wait(timeout=5)
+            return block_a, False
+
+        with (patch.object(sounddevice, "RawInputStream") as mic,
+              patch.object(sounddevice, "RawOutputStream") as speaker):
+            mic.return_value.__enter__.return_value.read.side_effect = fake_mic
+            speaker.return_value.__enter__.return_value.write.side_effect = lambda pcm: played_at_b.append(bytes(pcm))
+            a2.studio.live_button.click()
+            try:
+                self.wait_for(lambda: len(played_at_b) >= 1, "Replaced live PCM did not reach B")
+                self.assertEqual(played_at_b[0], replace_pcm[:LIVE_BYTES])
+                self.assertNotEqual(played_at_b[0], block_a)
+                a2.studio.live_button.click()
+            finally:
+                release.set()
+            self.wait_for(lambda: a2.studio.live_input is None and b2.studio.live_output is None,
+                          "Live replacement stream did not stop")
