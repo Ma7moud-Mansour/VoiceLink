@@ -22,7 +22,7 @@ from endpoint import Clip, LiveOutput, Playback, read_key
 from evidence import write_csv
 from lab import export_rehearsal, open_passive_demo, run_rehearsal
 from listener import InvitedListener
-from relay import RelayFrame
+from relay import RelayFrame, normalize_wav_bytes
 from voice_protocol import LIVE_END, LIVE_START, OAEP, RSA_BITS, RSA_EXPONENT, make_wav
 
 
@@ -122,6 +122,8 @@ class RelayMonitor(QWidget):
         self._attacker_rsa = None
         self.active_armed = False
         self.active_replace_path = ""
+        self.active_replace_b64 = ""
+        self.active_replace_name = ""
         self.active_modified_count = 0
         self.last_active_event = None
         body = QVBoxLayout(self)
@@ -324,9 +326,13 @@ class RelayMonitor(QWidget):
         replace_param = QWidget()
         rp_box = QHBoxLayout(replace_param)
         rp_box.setContentsMargins(0, 0, 0, 0)
-        rp_box.setSpacing(8)
+        rp_box.setSpacing(6)
         self.active_wav_label = label("No sender WAV chosen", "hint", True)
         rp_box.addWidget(self.active_wav_label, 1)
+        self.active_use_captured = action("Use captured", "small", "wave")
+        self.active_use_captured.setToolTip("Use the last decrypted voice note from A/B as replacement audio.")
+        self.active_use_captured.clicked.connect(self._use_captured_wav)
+        rp_box.addWidget(self.active_use_captured)
         self.active_wav_button = action("Choose WAV…", "small", "folder")
         self.active_wav_button.clicked.connect(self._choose_replace_wav)
         rp_box.addWidget(self.active_wav_button)
@@ -583,13 +589,31 @@ class RelayMonitor(QWidget):
         self._refresh_mitm_controls()
 
     def set_active_replace_wav(self, path):
+        self.active_replace_b64 = ""
+        self.active_replace_name = ""
         if not path:
             self.active_replace_path = ""
             self.active_wav_label.setText("No sender WAV chosen")
         else:
-            clip = Clip.from_file(path)
+            raw = Path(path).read_bytes()
+            norm_wav, _ = normalize_wav_bytes(raw)
+            clip = Clip.from_wav(norm_wav)
             self.active_replace_path = str(path)
-            self.active_wav_label.setText(f"{Path(path).name} ({clip.seconds:.1f} s)")
+            self.active_replace_name = Path(path).name
+            self.active_wav_label.setText(f"{self.active_replace_name} ({clip.seconds:.1f} s)")
+        self._sync_active_config()
+
+    def _use_captured_wav(self):
+        if self.last_plain_clip is None:
+            self.active_detail_label.setText(
+                "No decrypted voice note captured yet. Load endpoint.key before Start relay, then have A send a note."
+            )
+            return
+        self.active_replace_path = ""
+        self.active_replace_b64 = base64.b64encode(self.last_plain_clip.wav).decode("ascii")
+        self.active_replace_name = "captured_sender.wav"
+        self.active_wav_label.setText(f"Captured voice ({self.last_plain_clip.seconds:.1f} s)")
+        self.active_detail_label.setText("Loaded sender's captured voice. Click Arm active attack to inject it live or in notes.")
         self._sync_active_config()
 
     def _choose_replace_wav(self):
@@ -602,6 +626,7 @@ class RelayMonitor(QWidget):
         try:
             self.set_active_replace_wav(path)
         except (OSError, ValueError) as error:
+            self.active_detail_label.setText(f"WAV error: {error}")
             self._notify(str(error), "error")
 
     def _on_active_mode_changed(self, index):
@@ -623,6 +648,14 @@ class RelayMonitor(QWidget):
             self.active_arm_button.setText("Disarm attack")
             variant(self.active_arm_button, "variant", "danger")
             self.active_arm_button.setIcon(icon("stop", ROSE))
+            if mode in ("splice", "replace") and self.mitm_mode != "compromised":
+                self.active_detail_label.setText(
+                    "Needs compromised key! Stop relay → Load key… (same endpoint.key as A & B) → Start relay → reconnect A & B."
+                )
+            elif mode == "replace" and not self.active_replace_path and not self.active_replace_b64:
+                self.active_detail_label.setText(
+                    "Choose a WAV file (or click Use captured) so M has audio to inject."
+                )
         else:
             set_badge(self.active_badge, "Disarmed", "neutral")
             self.active_arm_button.setText("Arm active attack")
@@ -639,6 +672,8 @@ class RelayMonitor(QWidget):
             "cut_start_s": self.cut_start.value(),
             "cut_end_s": max(self.cut_start.value(), self.cut_end.value()),
             "replace_path": self.active_replace_path,
+            "replace_wav_b64": self.active_replace_b64,
+            "replace_name": self.active_replace_name,
         }
         self.process.write((json.dumps(payload) + "\n").encode("utf-8"))
 

@@ -4,6 +4,7 @@ import array
 import base64
 import hashlib
 import hmac
+import io
 import math
 import os
 import select
@@ -11,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+import wave
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -106,6 +108,63 @@ def mitm_handshake_pair(left, hello_a, right, hello_b, mitm_key, mitm_private):
     return session_a, session_b
 
 
+def normalize_wav_bytes(raw):
+    """Convert any uncompressed 16-bit PCM WAV to mono 16 kHz 16-bit VoiceLink WAV."""
+    try:
+        return raw, samples(raw)
+    except ValueError:
+        pass
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as audio:
+            channels = audio.getnchannels()
+            width = audio.getsampwidth()
+            rate = audio.getframerate()
+            frames = audio.getnframes()
+            if width != 2 or channels < 1 or rate <= 0 or frames <= 0:
+                raise ValueError("Choose an uncompressed 16-bit PCM WAV file.")
+            pcm_raw = audio.readframes(min(frames, rate * 60))
+    except (wave.Error, EOFError) as error:
+        raise ValueError("Invalid WAV file.") from error
+    arr = array.array("h")
+    arr.frombytes(pcm_raw[:len(pcm_raw) - (len(pcm_raw) % (2 * channels))])
+    if sys.byteorder == "big":
+        arr.byteswap()
+    if channels > 1:
+        mono = array.array("h", (sum(arr[i:i + channels]) // channels for i in range(0, len(arr), channels)))
+    else:
+        mono = arr
+    if rate != RATE:
+        out_len = max(1, int(len(mono) * RATE / rate))
+        out_len = min(out_len, RATE * 60)
+        scale = rate / RATE
+        max_idx = len(mono) - 1
+        resampled = array.array("h")
+        for i in range(out_len):
+            pos = i * scale
+            idx = int(pos)
+            frac = pos - idx
+            s0 = mono[idx]
+            s1 = mono[min(idx + 1, max_idx)]
+            resampled.append(int(s0 + (s1 - s0) * frac))
+        mono = resampled
+    if sys.byteorder == "big":
+        mono.byteswap()
+    pcm = mono.tobytes()
+    return make_wav(pcm), pcm
+
+
+def reverse_pcm_samples(pcm):
+    """Reverse 16-bit PCM samples in a live block (keeps sender timbre, audibly scrambled)."""
+    arr = array.array("h")
+    arr.frombytes(pcm)
+    if sys.byteorder == "big":
+        arr.byteswap()
+    arr.reverse()
+    if sys.byteorder == "big":
+        arr.byteswap()
+    return arr.tobytes()
+
+
 def splice_voice_wav(wav_bytes, cut_start_s, cut_end_s):
     """Remove [cut_start_s, cut_end_s] from a sender WAV, keeping valid 16 kHz PCM."""
     pcm = samples(wav_bytes)
@@ -142,17 +201,20 @@ class ActiveConfig:
             self.armed = bool(msg.get("armed", False))
             self.cut_start_s = max(0.0, float(msg.get("cut_start_s", 0.0)))
             self.cut_end_s = max(self.cut_start_s, float(msg.get("cut_end_s", 1.5)))
+            wav_b64 = msg.get("replace_wav_b64")
             path = msg.get("replace_path")
-            if path is not None:
+            if wav_b64:
+                raw = base64.b64decode(wav_b64)
+                self.replace_wav, self.replace_pcm = normalize_wav_bytes(raw)
+                self.replace_name = msg.get("replace_name") or "captured_sender.wav"
+            elif path is not None:
                 if not path:
                     self.replace_wav = None
                     self.replace_pcm = None
                     self.replace_name = ""
                 else:
                     raw = open(path, "rb").read()
-                    pcm = samples(raw)
-                    self.replace_wav = raw
-                    self.replace_pcm = pcm
+                    self.replace_wav, self.replace_pcm = normalize_wav_bytes(raw)
                     self.replace_name = os.path.basename(path)
             self.live_offset = 0
             self.live_block_index = 0
@@ -207,7 +269,7 @@ def serve_pair(left, right, observe=print, evidence=None, on_frame=None, on_shar
                 active_evt = None
                 cfg = active_config.snapshot() if active_config is not None else ("off", False, 0.0, 0.0, None, None, "")
                 a_mode, a_armed, cut_s, cut_e, rep_wav, rep_pcm, rep_name = cfg
-                attack_ready = a_armed and a_mode != "off" and role == "A"
+                attack_ready = a_armed and a_mode != "off"
 
                 if mitm_sessions is not None and len(data) >= RECORD_OVERHEAD:
                     rx_session = mitm_sessions[0] if role == "A" else mitm_sessions[1]
@@ -230,23 +292,22 @@ def serve_pair(left, right, observe=print, evidence=None, on_frame=None, on_shar
                                         }
                                     elif dec_kind == b"L" and decrypted_plain[:1] == LIVE_PCM:
                                         idx = active_config.next_live_index()
-                                        t_sec = idx * 0.1
-                                        if cut_s <= t_sec < cut_e:
-                                            forward_plain = LIVE_PCM + bytes(LIVE_BYTES)
-                                            active_evt = {
-                                                "mode": "splice", "sender": role, "recipient": peer, "kind": "Live",
-                                                "orig_sha256": hashlib.sha256(decrypted_plain).hexdigest(),
-                                                "mod_sha256": hashlib.sha256(forward_plain).hexdigest(),
-                                                "blocked": False,
-                                                "detail": f"Cut live block at {t_sec:.1f}s (inside {cut_s:.1f}s-{cut_e:.1f}s window)",
-                                            }
+                                        scrambled = reverse_pcm_samples(decrypted_plain[1:])
+                                        forward_plain = LIVE_PCM + scrambled
+                                        active_evt = {
+                                            "mode": "splice", "sender": role, "recipient": peer, "kind": "Live",
+                                            "orig_sha256": hashlib.sha256(decrypted_plain).hexdigest(),
+                                            "mod_sha256": hashlib.sha256(forward_plain).hexdigest(),
+                                            "blocked": False,
+                                            "detail": f"Spliced/reversed {role}'s live voice block #{idx + 1} in real time",
+                                        }
                                 elif a_mode == "replace":
                                     if rep_wav is None or rep_pcm is None:
                                         active_evt = {
                                             "mode": "replace", "sender": role, "recipient": peer,
                                             "kind": "Voice" if dec_kind == b"V" else "Live",
                                             "orig_sha256": "", "mod_sha256": "", "blocked": True,
-                                            "detail": "Choose a sender WAV file before arming Replace mode.",
+                                            "detail": "Choose a WAV or click Use captured before arming Replace.",
                                         }
                                     elif dec_kind == b"V":
                                         forward_plain = rep_wav
@@ -255,7 +316,7 @@ def serve_pair(left, right, observe=print, evidence=None, on_frame=None, on_shar
                                             "orig_sha256": hashlib.sha256(decrypted_plain).hexdigest(),
                                             "mod_sha256": hashlib.sha256(forward_plain).hexdigest(),
                                             "blocked": False,
-                                            "detail": f"Replaced A's voice note with {rep_name} ({len(rep_pcm)/(2*RATE):.1f}s)",
+                                            "detail": f"Replaced {role}'s voice note with {rep_name} ({len(rep_pcm)/(2*RATE):.1f}s)",
                                         }
                                     elif dec_kind == b"L" and decrypted_plain[:1] == LIVE_PCM:
                                         chunk = active_config.next_live_slice()
@@ -266,7 +327,7 @@ def serve_pair(left, right, observe=print, evidence=None, on_frame=None, on_shar
                                                 "orig_sha256": hashlib.sha256(decrypted_plain).hexdigest(),
                                                 "mod_sha256": hashlib.sha256(forward_plain).hexdigest(),
                                                 "blocked": False,
-                                                "detail": f"Injected sender WAV ({rep_name}) into live stream",
+                                                "detail": f"Injected {rep_name} into {role} → {peer} live call",
                                             }
                             outbound, _ = tx_session.seal(dec_kind, dec_mid, forward_plain)
                     except ValueError:
