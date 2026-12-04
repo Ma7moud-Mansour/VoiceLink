@@ -109,6 +109,7 @@ class RelayMonitor(QWidget):
         self.mitm_key_path = ""
         self.mitm_mode = "keyless"
         self.mitm_decrypted = False
+        self.mitm_decrypt_failed = False
         self.mitm_listening = False
         self.mitm_live_output = None
         self.mitm_audio_events = queue.Queue()
@@ -418,6 +419,7 @@ class RelayMonitor(QWidget):
     def _reset_mitm_state(self, clear_capture=False):
         self._stop_mitm_audio()
         self.mitm_decrypted = False
+        self.mitm_decrypt_failed = False
         self.mitm_mode = "keyless"
         if clear_capture:
             self.last_noise_clip = None
@@ -487,15 +489,18 @@ class RelayMonitor(QWidget):
         )
         if can_decrypt:
             self.mitm_decrypted = True
+            self.mitm_decrypt_failed = False
             set_badge(self.mitm_badge, "Decrypted (Clear)", "accent")
             self.mitm_stage_label.setText(
                 "Stage 2 · Decryption succeeded (HMAC OK · RSA OK · AES OK)\n"
                 "Audio output: clear recovered voice (A & B unaware)"
             )
-            if self.mitm_listening and self.last_plain_clip is not None and self.mitm_live_output is None:
+            if self.last_plain_clip is not None and self.mitm_live_output is None:
+                self.mitm_listening = True
                 self.mitm_playback.start(self.last_plain_clip)
         else:
             # Verify genuine cryptographic failure with an unrelated attacker RSA key.
+            self.mitm_decrypt_failed = True
             rsa_reason = "Decryption failed"
             if self.last_rsa_wrap:
                 if self._attacker_rsa is None:
@@ -507,8 +512,8 @@ class RelayMonitor(QWidget):
                 except ValueError as error:
                     rsa_reason = str(error)
             set_badge(self.mitm_badge, "Confidentiality held", "good")
-            reason = ("Loaded key did not match A & B" if self.mitm_mode == "key_mismatch"
-                      else "Attacker lacks shared endpoint key")
+            reason = ("Loaded key did not match A & B — use the same endpoint.key" if self.mitm_mode == "key_mismatch"
+                      else "No key loaded — load endpoint.key before Start relay to decrypt")
             self.mitm_stage_label.setText(
                 f"HMAC-SHA256: FAILED ({reason})\n"
                 f"RSA-3072-OAEP: FAILED ({rsa_reason})\n"
@@ -528,7 +533,7 @@ class RelayMonitor(QWidget):
         )
         if "rsa_wrap" in info:
             self.last_rsa_wrap = base64.b64decode(info["rsa_wrap"])
-        if not self.mitm_decrypted:
+        if not self.mitm_decrypted and not self.mitm_decrypt_failed:
             set_badge(self.mitm_badge, "Encrypted (Noise)", "warm")
             self.mitm_stage_label.setText(
                 f"Stage 1 · Intercepted {info['sender']} → {info['recipient']} {info['kind']} (no consent)\n"
@@ -799,8 +804,16 @@ class RelayMonitor(QWidget):
                     self._notify(f"Listening on {self.bound_to} · waiting for A and B.")
                 elif kind == "paired":
                     self.mitm_mode = event.get("mitm_mode", "keyless")
+                    self.mitm_decrypt_failed = False
                     set_badge(self.state, "Pair connected", "good")
-                    self._notify(f"A and B are connected to {self.bound_to}.")
+                    if self.mitm_mode == "compromised":
+                        self.mitm_key_label.setText(f"Key matched handshake: {Path(self.mitm_key_path).name}")
+                        self._notify(f"A and B are connected to {self.bound_to} (MITM key matched).")
+                    elif self.mitm_mode == "key_mismatch":
+                        self.mitm_key_label.setText("Key mismatch! Load the exact key used on A & B.")
+                        self._notify("Loaded key did not match A & B's handshake. Fell back to keyless.", "warm")
+                    else:
+                        self._notify(f"A and B are connected to {self.bound_to}.")
                     self._refresh_mitm_controls()
                 elif kind == "unpaired":
                     self._stop_listener_output()
