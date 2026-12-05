@@ -703,3 +703,85 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(dialog.key, key)
         self.assertEqual(dialog.settings.key_hex, expected_hex)
         self.assertEqual(dialog.settings.key_path, "")
+
+    def test_keyless_rsa_mitm_without_any_key_on_m(self):
+        import sounddevice
+        from lab import synthetic_wav
+        from relay import reverse_pcm_samples
+        from studio import Settings
+        from voice_protocol import LIVE_BYTES, RATE, samples
+
+        a, b, m = self.window(), self.window(), self.window()
+        with socket.socket() as address:
+            address.bind(("127.0.0.1", 0))
+            port = address.getsockname()[1]
+
+        # M starts with NO key loaded at all!
+        m.nav.button(1).click()
+        self.assertEqual(m.relay.mitm_key_path, "")
+        m.relay.port.setValue(port)
+        m.relay.toggle.click()
+        self.wait_for(lambda: m.relay.state.text() == "Listening", "Keyless M did not start")
+
+        # A and B pair in Unauthenticated RSA mode (no shared key)
+        a.studio.connect_endpoint(Settings(port=port, role="A", unauthenticated=True), b"")
+        b.studio.connect_endpoint(Settings(port=port, role="B", unauthenticated=True), b"")
+        self.wait_for(lambda: a.studio.paired and b.studio.paired and m.relay.mitm_mode == "keyless_rsa_mitm",
+                      "Keyless RSA-MITM handshake did not succeed")
+
+        # 1. Passive MITM without any key: Noise first -> Decrypt -> exact WAV recovered!
+        wav_a = synthetic_wav("A")
+        wav_file = self.folder / "unauth_a.wav"
+        wav_file.write_bytes(wav_a)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(wav_file), "")):
+            a.studio.open_button.click()
+        a.studio.send_button.click()
+        self.wait_for(lambda: m.relay.last_plain_clip is not None and len(b.studio.notes) == 1,
+                      "Voice note did not cross keyless RSA-MITM")
+        self.assertFalse(m.relay.mitm_decrypted)
+        with patch.object(sounddevice, "RawOutputStream"):
+            m.relay.mitm_decrypt_button.click()
+        self.assertTrue(m.relay.mitm_decrypted)
+        self.assertEqual(m.relay.mitm_badge.text(), "Decrypted (Clear)")
+        self.assertEqual(m.relay.last_plain_clip.wav, wav_a)
+        m.relay._stop_mitm_audio()
+
+        # 2. Active MITM without any key: Splice voice note AND live call!
+        m.relay.active_tab_button.click()
+        m.relay.active_mode.setCurrentIndex(1)  # splice
+        m.relay.cut_start.setValue(0.0)
+        m.relay.cut_end.setValue(10.0)
+        m.relay.active_arm_button.click()
+        time.sleep(0.1)
+        a.studio.send_button.click()
+        self.wait_for(lambda: len(b.studio.notes) == 2 and b.studio.notes[1].status == "Verified",
+                      "Keyless Active Splice note was not verified at B")
+        self.assertEqual(samples(b.studio.notes[1].clip.wav), samples(wav_a)[10 * RATE * 2:])
+
+        # Live call Splice without any key: B receives reversed PCM block continuously
+        block_a = b"\x01\x00\x02\x00" * (LIVE_BYTES // 4)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        reads = [0]
+        played_b = []
+
+        def fake_mic(_frames):
+            reads[0] += 1
+            if reads[0] > 2:
+                release.wait(timeout=5)
+            return block_a, False
+
+        with (patch.object(sounddevice, "RawInputStream") as mic,
+              patch.object(sounddevice, "RawOutputStream") as speaker):
+            mic.return_value.__enter__.return_value.read.side_effect = fake_mic
+            speaker.return_value.__enter__.return_value.write.side_effect = lambda pcm: played_b.append(bytes(pcm))
+            a.studio.live_button.click()
+            try:
+                self.wait_for(lambda: len(played_b) >= 1, "Spliced live audio did not reach B")
+                self.assertEqual(played_b[0], reverse_pcm_samples(block_a))
+                self.assertNotEqual(played_b[0], block_a)
+                a.studio.live_button.click()
+            finally:
+                release.set()
+            self.wait_for(lambda: a.studio.live_input is None and b.studio.live_output is None,
+                          "Live stream did not stop cleanly")

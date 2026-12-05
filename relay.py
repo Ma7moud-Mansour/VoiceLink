@@ -26,7 +26,7 @@ from evidence import FIELDS, event
 from voice_protocol import (
     GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, LISTENER_PREFIX, LIVE_BYTES, LIVE_END, LIVE_PCM,
     LIVE_START, MAGIC, NONCE_BYTES, PROTOCOL, RATE, RECORD_OVERHEAD, RSA_BITS, RSA_BYTES, RSA_EXPONENT,
-    Session, make_wav, read_frame, samples, send_frame,
+    UNAUTH_MAGIC, Session, make_wav, read_frame, samples, send_frame, unauthenticated_mac_key,
 )
 
 
@@ -108,6 +108,38 @@ def mitm_handshake_pair(left, hello_a, right, hello_b, mitm_key, mitm_private):
     sid_b = hashlib.sha256(PROTOCOL + b"/session/" + fake_a_body + body_b).digest()[:16]
     session_a = Session(mitm_key, sid_a, b"B", mitm_private, pub_a)
     session_b = Session(mitm_key, sid_b, b"A", mitm_private, pub_b)
+    return session_a, session_b
+
+
+def mitm_unauthenticated_handshake_pair(left, hello_a, right, hello_b, mitm_private):
+    """Keyless RSA-MITM proxy against an unauthenticated handshake (no pre-shared key needed)."""
+    context = PROTOCOL + b"/unauth-hello/"
+    body_a, tag_a = hello_a[:-HMAC_BYTES], hello_a[-HMAC_BYTES:]
+    body_b, tag_b = hello_b[:-HMAC_BYTES], hello_b[-HMAC_BYTES:]
+    if (not body_a.startswith(b"A" + UNAUTH_MAGIC) or not body_b.startswith(b"B" + UNAUTH_MAGIC)
+            or not hmac.compare_digest(tag_a, hashlib.sha256(context + body_a).digest())
+            or not hmac.compare_digest(tag_b, hashlib.sha256(context + body_b).digest())):
+        return None
+    mod_a = int.from_bytes(body_a[-RSA_BYTES:], "big")
+    mod_b = int.from_bytes(body_b[-RSA_BYTES:], "big")
+    if mod_a.bit_length() != RSA_BITS or mod_b.bit_length() != RSA_BITS:
+        return None
+    pub_a = rsa.RSAPublicNumbers(RSA_EXPONENT, mod_a).public_key()
+    pub_b = rsa.RSAPublicNumbers(RSA_EXPONENT, mod_b).public_key()
+
+    mitm_mod = mitm_private.public_key().public_numbers().n.to_bytes(RSA_BYTES, "big")
+    fake_b_body = b"B" + UNAUTH_MAGIC + os.urandom(32) + mitm_mod
+    fake_a_body = b"A" + UNAUTH_MAGIC + os.urandom(32) + mitm_mod
+    fake_hello_b = fake_b_body + hashlib.sha256(context + fake_b_body).digest()
+    fake_hello_a = fake_a_body + hashlib.sha256(context + fake_a_body).digest()
+
+    send_frame(left, fake_hello_b)
+    send_frame(right, fake_hello_a)
+
+    sid_a = hashlib.sha256(PROTOCOL + b"/session/" + body_a + fake_b_body).digest()[:16]
+    sid_b = hashlib.sha256(PROTOCOL + b"/session/" + fake_a_body + body_b).digest()[:16]
+    session_a = Session(unauthenticated_mac_key(sid_a), sid_a, b"B", mitm_private, pub_a)
+    session_b = Session(unauthenticated_mac_key(sid_b), sid_b, b"A", mitm_private, pub_b)
     return session_a, session_b
 
 
@@ -553,7 +585,8 @@ def accept_pair(server, pairing_timeout=30, stop=None, mitm_key=None, mitm_priva
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 client.settimeout(5)
                 greeting = read_frame(client, limit=HELLO_BYTES)
-                if len(greeting) != HELLO_BYTES or not greeting.startswith((b"A" + MAGIC, b"B" + MAGIC)):
+                valid_prefixes = (b"A" + MAGIC, b"B" + MAGIC, b"A" + UNAUTH_MAGIC, b"B" + UNAUTH_MAGIC)
+                if len(greeting) != HELLO_BYTES or not greeting.startswith(valid_prefixes):
                     raise ValueError("Invalid endpoint greeting")
                 client.settimeout(None)
             except (OSError, EOFError, ValueError):
@@ -567,7 +600,7 @@ def accept_pair(server, pairing_timeout=30, stop=None, mitm_key=None, mitm_priva
                 pending = client, greeting, time.monotonic() + pairing_timeout
                 continue
             first, first_greeting, _ = pending
-            if first_greeting[:1] == greeting[:1]:
+            if first_greeting[:1] == greeting[:1] or first_greeting[1:5] != greeting[1:5]:
                 close_socket(client)
                 continue
             pending = None
@@ -580,10 +613,18 @@ def accept_pair(server, pairing_timeout=30, stop=None, mitm_key=None, mitm_priva
                 left.settimeout(5)
                 right.settimeout(5)
                 sessions = None
-                if mitm_key is not None and mitm_private is not None:
+                is_unauth = hello_a[1:5] == UNAUTH_MAGIC
+                if is_unauth:
+                    priv = mitm_private or rsa.generate_private_key(
+                        public_exponent=RSA_EXPONENT, key_size=RSA_BITS
+                    )
+                    sessions = mitm_unauthenticated_handshake_pair(left, hello_a, right, hello_b, priv)
+                    if on_mitm:
+                        on_mitm(sessions, "keyless_rsa_mitm" if sessions is not None else "keyless")
+                elif mitm_key is not None and mitm_private is not None:
                     sessions = mitm_handshake_pair(left, hello_a, right, hello_b, mitm_key, mitm_private)
                     if on_mitm:
-                        on_mitm(sessions)
+                        on_mitm(sessions, "compromised" if sessions is not None else "key_mismatch")
                 if sessions is None:
                     send_frame(left, hello_b)
                     send_frame(right, hello_a)
@@ -617,6 +658,7 @@ if __name__ == "__main__":
         mitm_key = args.mitm_key.read_bytes()
         if len(mitm_key) != 32:
             parser.exit(1, "MITM key must be 32 bytes.\n")
+    if args.mitm_key or args.json:
         mitm_private = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
     with ExitStack() as stack:
         server = stack.enter_context(socket.create_server((args.host, args.port)))
@@ -676,16 +718,15 @@ if __name__ == "__main__":
             observer = lambda line: print(line, flush=True)
             print(f"Listening on {args.host}:{args.port}. Waiting for both laptops.", flush=True)
         while True:
-            active_mitm = [None]
+            active_mitm = [None, "keyless"]
 
-            def set_mitm(sessions):
+            def set_mitm(sessions, mode="keyless"):
                 active_mitm[0] = sessions
+                active_mitm[1] = mode
 
             peers = accept_pair(server, mitm_key=mitm_key, mitm_private=mitm_private, on_mitm=set_mitm)
             if args.json:
-                mode = ("compromised" if active_mitm[0] is not None
-                        else "key_mismatch" if mitm_key is not None else "keyless")
-                print(json.dumps({"type": "paired", "mitm_mode": mode}), flush=True)
+                print(json.dumps({"type": "paired", "mitm_mode": active_mitm[1]}), flush=True)
             serve_pair(*peers, observe=observer, evidence=record if writer or args.json else None,
                        on_frame=on_frame, on_shared=on_shared,
                        mitm_sessions=active_mitm[0], on_intercept=on_intercept,

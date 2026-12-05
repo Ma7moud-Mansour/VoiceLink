@@ -14,7 +14,8 @@ from evidence import LiveTurn, event
 from relay import close_socket
 from voice_protocol import (
     LIMIT, LISTENER_PREFIX, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE, RECORD_OVERHEAD,
-    RECORD_SECONDS, SHARE_ENDED, SHARE_STARTED, Session, handshake, make_wav, read_frame, samples, send_frame,
+    RECORD_SECONDS, SHARE_ENDED, SHARE_STARTED, Session, handshake, handshake_unauthenticated,
+    make_wav, read_frame, samples, send_frame,
 )
 
 CAPTURE_BYTES = RATE * 2 * RECORD_SECONDS
@@ -343,11 +344,12 @@ class LiveOutput:
 class EndpointConnection:
     """An independent TCP/crypto session with cancellation and serialized writes."""
 
-    def __init__(self, address, role, key, events):
+    def __init__(self, address, role, key, events, unauthenticated=False):
         self.address = address
         self.role = role
         self.peer = "B" if role == "A" else "A"
         self._key = key
+        self.unauthenticated = unauthenticated
         self.events = events
         self.session = None
         self.socket = None
@@ -374,7 +376,10 @@ class EndpointConnection:
                 self.socket = sock
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(35)
-            self.session = handshake(sock, self.role.encode(), self._key)
+            if self.unauthenticated:
+                self.session = handshake_unauthenticated(sock, self.role.encode())
+            else:
+                self.session = handshake(sock, self.role.encode(), self._key)
             sock.settimeout(None)
             greeted = True
             self._emit("connected")

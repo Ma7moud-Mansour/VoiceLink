@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 LIMIT = 4 * 1024 * 1024
 MAGIC = b"VLC3"
+UNAUTH_MAGIC = b"VLU3"
 HEADER = struct.Struct("!4s16sccQ16s")
 RSA_BITS = 3072
 RSA_BYTES = RSA_BITS // 8
@@ -217,3 +218,33 @@ def handshake(sock, role, master):
     ordered = local + announcement if role == b"A" else announcement + local
     sid = hashlib.sha256(PROTOCOL + b"/session/" + ordered).digest()[:16]
     return Session(master, sid, role, private_key, public_key)
+
+
+def unauthenticated_mac_key(sid):
+    """Public session-derived MAC key used only in the vulnerable unauthenticated RSA demo."""
+    return hashlib.sha256(PROTOCOL + b"/unauth-mac/" + sid).digest()
+
+
+def handshake_unauthenticated(sock, role):
+    """Unauthenticated RSA-3072 handshake (no PSK/CA) for demonstrating textbook keyless RSA-MITM."""
+    if role not in (b"A", b"B"):
+        raise ValueError("Invalid role")
+    private_key = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
+    modulus = private_key.public_key().public_numbers().n.to_bytes(RSA_BYTES, "big")
+    local = role + UNAUTH_MAGIC + os.urandom(32) + modulus
+    context = PROTOCOL + b"/unauth-hello/"
+    send_frame(sock, local + hashlib.sha256(context + local).digest())
+    remote = read_frame(sock, limit=HELLO_BYTES)
+    peer = b"B" if role == b"A" else b"A"
+    if len(remote) != HELLO_BYTES or not remote.startswith(peer + UNAUTH_MAGIC):
+        raise ValueError("Invalid unauthenticated peer greeting. Match the mode on both A and B.")
+    announcement, digest = remote[:-HMAC_BYTES], remote[-HMAC_BYTES:]
+    if not hmac.compare_digest(digest, hashlib.sha256(context + announcement).digest()):
+        raise ValueError("Corrupted unauthenticated peer greeting.")
+    peer_modulus = int.from_bytes(announcement[-RSA_BYTES:], "big")
+    if peer_modulus.bit_length() != RSA_BITS:
+        raise ValueError("Invalid RSA public key in the peer greeting")
+    public_key = rsa.RSAPublicNumbers(RSA_EXPONENT, peer_modulus).public_key()
+    ordered = local + announcement if role == b"A" else announcement + local
+    sid = hashlib.sha256(PROTOCOL + b"/session/" + ordered).digest()[:16]
+    return Session(unauthenticated_mac_key(sid), sid, role, private_key, public_key)

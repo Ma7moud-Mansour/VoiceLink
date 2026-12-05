@@ -44,6 +44,7 @@ class Settings:
     role: str = "A"
     key_path: str = ""
     key_hex: str = ""
+    unauthenticated: bool = False
 
 
 @dataclass
@@ -121,6 +122,12 @@ class SettingsDialog(QDialog):
         fields.addRow("Key file", key_field)
         fields.addRow("Key text (hex)", text_field)
         body.addLayout(fields)
+        self.unauth_checkbox = QCheckBox("Unauthenticated RSA (no shared key — vulnerable to keyless MITM)")
+        self.unauth_checkbox.setChecked(settings.unauthenticated)
+        self.unauth_checkbox.toggled.connect(self._toggle_unauth)
+        body.addWidget(self.unauth_checkbox)
+        self._choose_button = choose
+        self._copy_hex_button = copy_hex
         self.error = label("", "error", True)
         self.error.hide()
         body.addWidget(self.error)
@@ -131,6 +138,8 @@ class SettingsDialog(QDialog):
         new_hex = action("Generate hex", "quiet")
         new_hex.clicked.connect(self._generate_hex)
         tools.addWidget(new_hex)
+        self._new_key_button = new_key
+        self._new_hex_button = new_hex
         tools.addStretch()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         confirm = buttons.addButton("Connect", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -140,6 +149,13 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         tools.addWidget(buttons)
         body.addLayout(tools)
+        self._toggle_unauth(settings.unauthenticated)
+
+    def _toggle_unauth(self, checked):
+        for widget in (self.key_path, self.key_text, self._choose_button, self._copy_hex_button,
+                       self._new_key_button, self._new_hex_button):
+            widget.setEnabled(not checked)
+        self.error.hide()
 
     def _on_key_text_edited(self, _text):
         self.key_path.clear()
@@ -196,12 +212,21 @@ class SettingsDialog(QDialog):
         host = self.host.text().strip()
         path = self.key_path.text().strip()
         hex_text = self.key_text.text().strip()
-        if not host or (not path and not hex_text):
+        unauth = self.unauth_checkbox.isChecked()
+        if not host:
+            self._show_error("Enter a relay address.")
+            return
+        if not unauth and not path and not hex_text:
             self._show_error("Enter a relay address and provide a key file or hex key.")
             return
         port, valid = self.port.validator().locale().toInt(self.port.text())
         if not valid or not 1 <= port <= 65535:
             self._show_error("Enter a TCP port from 1 to 65535.")
+            return
+        if unauth:
+            self.key = b""
+            self.settings = Settings(host, port, self.role.currentText(), "", "", True)
+            self.accept()
             return
         try:
             if hex_text:
@@ -211,7 +236,7 @@ class SettingsDialog(QDialog):
         except (OSError, ValueError) as error:
             self._show_error(str(error))
             return
-        self.settings = Settings(host, port, self.role.currentText(), path, format_key_hex(self.key))
+        self.settings = Settings(host, port, self.role.currentText(), path, format_key_hex(self.key), False)
         self.accept()
 
 
@@ -677,10 +702,17 @@ class Studio(QWidget):
     def connect_endpoint(self, settings, key):
         if self.connection:
             self.disconnect()
-        key_hex = format_key_hex(key)
-        self.settings = Settings(settings.host, settings.port, settings.role, settings.key_path, key_hex)
-        self.key_display.setText(key_hex)
-        self.connection = EndpointConnection((settings.host, settings.port), settings.role, key, self.network)
+        if settings.unauthenticated:
+            self.settings = Settings(settings.host, settings.port, settings.role, "", "", True)
+            self.key_display.setText("Unauthenticated RSA (no shared key)")
+        else:
+            key_hex = format_key_hex(key)
+            self.settings = Settings(settings.host, settings.port, settings.role, settings.key_path, key_hex, False)
+            self.key_display.setText(key_hex)
+        self.connection = EndpointConnection(
+            (settings.host, settings.port), settings.role, key, self.network,
+            unauthenticated=settings.unauthenticated,
+        )
         self.connection.start()
         self.state_changed.emit("Waiting for peer", "warm", self.settings.role)
         self.notify("Waiting for the other role to connect to the same relay.")

@@ -490,17 +490,23 @@ class RelayMonitor(QWidget):
             return
 
         can_decrypt = (
-            self.mitm_mode == "compromised"
+            self.mitm_mode in ("compromised", "keyless_rsa_mitm")
             and (self.last_plain_clip is not None or self.last_intercept.get("decrypted"))
         )
         if can_decrypt:
             self.mitm_decrypted = True
             self.mitm_decrypt_failed = False
             set_badge(self.mitm_badge, "Decrypted (Clear)", "accent")
-            self.mitm_stage_label.setText(
-                "Stage 2 · Decryption succeeded (HMAC OK · RSA OK · AES OK)\n"
-                "Audio output: clear recovered voice (A & B unaware)"
-            )
+            if self.mitm_mode == "keyless_rsa_mitm":
+                self.mitm_stage_label.setText(
+                    "Stage 2 · Keyless RSA-MITM succeeded (NO key needed!)\n"
+                    "Unauthenticated RSA key swap → clear recovered voice"
+                )
+            else:
+                self.mitm_stage_label.setText(
+                    "Stage 2 · Decryption succeeded (HMAC OK · RSA OK · AES OK)\n"
+                    "Audio output: clear recovered voice (A & B unaware)"
+                )
             if self.last_plain_clip is not None and self.mitm_live_output is None:
                 self.mitm_listening = True
                 self.mitm_playback.start(self.last_plain_clip)
@@ -648,9 +654,9 @@ class RelayMonitor(QWidget):
             self.active_arm_button.setText("Disarm attack")
             variant(self.active_arm_button, "variant", "danger")
             self.active_arm_button.setIcon(icon("stop", ROSE))
-            if mode in ("splice", "replace") and self.mitm_mode != "compromised":
+            if mode in ("splice", "replace") and self.mitm_mode not in ("compromised", "keyless_rsa_mitm"):
                 self.active_detail_label.setText(
-                    "Needs compromised key! Stop relay → Load key… (same endpoint.key as A & B) → Start relay → reconnect A & B."
+                    "Needs Unauthenticated RSA mode on A & B OR Load key… (endpoint.key) before Start relay."
                 )
             elif mode == "replace" and not self.active_replace_path and not self.active_replace_b64:
                 self.active_detail_label.setText(
@@ -841,7 +847,10 @@ class RelayMonitor(QWidget):
                     self.mitm_mode = event.get("mitm_mode", "keyless")
                     self.mitm_decrypt_failed = False
                     set_badge(self.state, "Pair connected", "good")
-                    if self.mitm_mode == "compromised":
+                    if self.mitm_mode == "keyless_rsa_mitm":
+                        self.mitm_key_label.setText("Keyless RSA-MITM active (unauthenticated handshake)")
+                        self._notify(f"A and B paired in Unauthenticated RSA mode — M intercepted with NO key!")
+                    elif self.mitm_mode == "compromised":
                         self.mitm_key_label.setText(f"Key matched handshake: {Path(self.mitm_key_path).name}")
                         self._notify(f"A and B are connected to {self.bound_to} (MITM key matched).")
                     elif self.mitm_mode == "key_mismatch":
@@ -850,6 +859,7 @@ class RelayMonitor(QWidget):
                     else:
                         self._notify(f"A and B are connected to {self.bound_to}.")
                     self._refresh_mitm_controls()
+                    self._refresh_active_controls()
                 elif kind == "unpaired":
                     self._stop_listener_output()
                     self._reset_mitm_state(clear_capture=False)
