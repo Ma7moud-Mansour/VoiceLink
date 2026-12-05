@@ -20,7 +20,8 @@ from desktop_theme import (
     action, badge, duration, icon, label, panel, set_badge, variant,
 )
 from endpoint import (
-    Capture, Clip, EndpointConnection, LiveInput, LiveOutput, Playback, create_key, measure_peaks, read_key,
+    Capture, Clip, EndpointConnection, LiveInput, LiveOutput, Playback,
+    create_key, format_key_hex, measure_peaks, parse_key_text, read_key,
 )
 from evidence import write_csv, write_live_csv
 from listener import ListenerInvite
@@ -42,6 +43,7 @@ class Settings:
     port: int = 4180
     role: str = "A"
     key_path: str = ""
+    key_hex: str = ""
 
 
 @dataclass
@@ -75,12 +77,13 @@ class SettingsDialog(QDialog):
     def __init__(self, parent, settings):
         super().__init__(parent)
         self.setWindowTitle("Connect endpoint · VoiceLink")
-        self.setMinimumWidth(485)
+        self.setMinimumWidth(540)
         body = QVBoxLayout(self)
         body.setContentsMargins(21, 18, 21, 19)
         body.setSpacing(12)
         body.addWidget(label("Connect endpoint", "heading"))
-        body.addWidget(label("Choose the relay address and the key shared by A and B.", "muted", True))
+        body.addWidget(label("Choose the relay address and share the key as a file or 64-character hex text.",
+                             "muted", True))
         fields = QFormLayout()
         fields.setHorizontalSpacing(18)
         fields.setVerticalSpacing(9)
@@ -92,7 +95,7 @@ class SettingsDialog(QDialog):
         self.role.addItems(("A", "B"))
         self.role.setCurrentText(settings.role)
         self.key_path = QLineEdit(settings.key_path)
-        self.key_path.setPlaceholderText("Choose a shared endpoint key")
+        self.key_path.setPlaceholderText("Choose a shared endpoint key file")
         self.key_path.setReadOnly(True)
         self.key_path.setMinimumWidth(180)
         choose = action("Browse…", symbol="folder")
@@ -100,10 +103,23 @@ class SettingsDialog(QDialog):
         key_field = QHBoxLayout()
         key_field.addWidget(self.key_path, 1)
         key_field.addWidget(choose)
+
+        self.key_text = QLineEdit(settings.key_hex)
+        self.key_text.setAccessibleName("Endpoint key hex text")
+        self.key_text.setFont(QFont("Consolas", 10))
+        self.key_text.setPlaceholderText("Or paste / type 64-char hex key")
+        self.key_text.textEdited.connect(self._on_key_text_edited)
+        copy_hex = action("Copy", "small")
+        copy_hex.clicked.connect(self._copy_hex)
+        text_field = QHBoxLayout()
+        text_field.addWidget(self.key_text, 1)
+        text_field.addWidget(copy_hex)
+
         fields.addRow("Relay address", self.host)
         fields.addRow("TCP port", self.port)
         fields.addRow("Endpoint role", self.role)
         fields.addRow("Key file", key_field)
+        fields.addRow("Key text (hex)", text_field)
         body.addLayout(fields)
         self.error = label("", "error", True)
         self.error.hide()
@@ -112,6 +128,9 @@ class SettingsDialog(QDialog):
         new_key = action("Create key…", "quiet")
         new_key.clicked.connect(self._make_key)
         tools.addWidget(new_key)
+        new_hex = action("Generate hex", "quiet")
+        new_hex.clicked.connect(self._generate_hex)
+        tools.addWidget(new_hex)
         tools.addStretch()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         confirm = buttons.addButton("Connect", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -122,11 +141,36 @@ class SettingsDialog(QDialog):
         tools.addWidget(buttons)
         body.addLayout(tools)
 
+    def _on_key_text_edited(self, _text):
+        self.key_path.clear()
+        self.error.hide()
+
+    def _copy_hex(self):
+        value = self.key_text.text().strip()
+        if not value and self.key_path.text().strip():
+            try:
+                value = format_key_hex(read_key(self.key_path.text().strip()))
+                self.key_text.setText(value)
+            except (OSError, ValueError) as error:
+                self._show_error(str(error))
+                return
+        if value:
+            QApplication.clipboard().setText(value)
+
+    def _generate_hex(self):
+        self.key_path.clear()
+        self.key_text.setText(format_key_hex(os.urandom(32)))
+        self.error.hide()
+
     def _choose_key(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose endpoint key", self.key_path.text(),
                                               "Endpoint keys (*.key);;All files (*)")
         if path:
             self.key_path.setText(path)
+            try:
+                self.key_text.setText(format_key_hex(read_key(path)))
+            except (OSError, ValueError):
+                self.key_text.clear()
             self.error.hide()
 
     def _make_key(self):
@@ -136,10 +180,12 @@ class SettingsDialog(QDialog):
             return
         try:
             create_key(path)
-        except OSError as error:
+            key = read_key(path)
+        except (OSError, ValueError) as error:
             self._show_error(str(error))
         else:
             self.key_path.setText(path)
+            self.key_text.setText(format_key_hex(key))
             self.error.hide()
 
     def _show_error(self, text):
@@ -147,20 +193,25 @@ class SettingsDialog(QDialog):
         self.error.show()
 
     def _validate(self):
-        host, path = self.host.text().strip(), self.key_path.text()
-        if not host or not path:
-            self._show_error("Enter a relay address and choose a key.")
+        host = self.host.text().strip()
+        path = self.key_path.text().strip()
+        hex_text = self.key_text.text().strip()
+        if not host or (not path and not hex_text):
+            self._show_error("Enter a relay address and provide a key file or hex key.")
             return
         port, valid = self.port.validator().locale().toInt(self.port.text())
         if not valid or not 1 <= port <= 65535:
             self._show_error("Enter a TCP port from 1 to 65535.")
             return
         try:
-            self.key = read_key(path)
+            if hex_text:
+                self.key = parse_key_text(hex_text)
+            else:
+                self.key = read_key(path)
         except (OSError, ValueError) as error:
             self._show_error(str(error))
             return
-        self.settings = Settings(host, port, self.role.currentText(), path)
+        self.settings = Settings(host, port, self.role.currentText(), path, format_key_hex(self.key))
         self.accept()
 
 
@@ -497,6 +548,27 @@ class Studio(QWidget):
         self.live_button.clicked.connect(self.toggle_live)
         live.addWidget(self.live_button)
         body.addLayout(live)
+
+        body.addWidget(panel("rule"))
+        key_row = QHBoxLayout()
+        key_row.setSpacing(7)
+        key_row.addWidget(label("ENDPOINT KEY", "caption"))
+        self.key_display = QLineEdit()
+        self.key_display.setAccessibleName("Endpoint key")
+        self.key_display.setFont(QFont("Consolas", 9))
+        self.key_display.setPlaceholderText("Paste 64-char hex key or load a .key file")
+        self.key_display.textEdited.connect(self._on_screen_key_edited)
+        key_row.addWidget(self.key_display, 1)
+        self.copy_key_button = action("Copy", "small")
+        self.copy_key_button.setToolTip("Copy endpoint key hex to clipboard")
+        self.copy_key_button.clicked.connect(self._copy_endpoint_key)
+        key_row.addWidget(self.copy_key_button)
+        self.load_key_button = action("Load file…", "small", "folder")
+        self.load_key_button.setToolTip("Load a 32-byte .key file")
+        self.load_key_button.clicked.connect(self._load_key_from_screen)
+        key_row.addWidget(self.load_key_button)
+        body.addLayout(key_row)
+
         QTimer.singleShot(0, self.refresh_devices)
         return card
 
@@ -569,10 +641,45 @@ class Studio(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.connect_endpoint(dialog.settings, dialog.key)
 
+    def _on_screen_key_edited(self, text):
+        cleaned = text.strip()
+        self.settings.key_hex = cleaned
+        self.settings.key_path = ""
+        self._refresh_controls()
+
+    def _copy_endpoint_key(self):
+        value = self.key_display.text().strip()
+        if not value:
+            self.notify("No endpoint key loaded yet.", "warm")
+            return
+        QApplication.clipboard().setText(value)
+        self.notify("Endpoint key copied.")
+
+    def _load_key_from_screen(self):
+        if self.connection:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Choose endpoint key", self.settings.key_path,
+                                              "Endpoint keys (*.key);;All files (*)")
+        if not path:
+            return
+        try:
+            key = read_key(path)
+        except (OSError, ValueError) as error:
+            self.notify(str(error), "error")
+            return
+        key_hex = format_key_hex(key)
+        self.settings.key_path = path
+        self.settings.key_hex = key_hex
+        self.key_display.setText(key_hex)
+        self._refresh_controls()
+        self.notify(f"Loaded {Path(path).name}. Click Connect endpoint to pair.")
+
     def connect_endpoint(self, settings, key):
         if self.connection:
             self.disconnect()
-        self.settings = settings
+        key_hex = format_key_hex(key)
+        self.settings = Settings(settings.host, settings.port, settings.role, settings.key_path, key_hex)
+        self.key_display.setText(key_hex)
         self.connection = EndpointConnection((settings.host, settings.port), settings.role, key, self.network)
         self.connection.start()
         self.state_changed.emit("Waiting for peer", "warm", self.settings.role)
@@ -641,7 +748,10 @@ class Studio(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "Open a WAV recording", "", "WAV audio (*.wav)")
         if path:
             try:
-                self.load_clip(Clip.from_file(path), Path(path).name)
+                from relay import normalize_wav_bytes
+
+                wav, _ = normalize_wav_bytes(Path(path).read_bytes())
+                self.load_clip(Clip.from_wav(wav), Path(path).name)
             except (OSError, ValueError) as error:
                 self.notify(str(error), "error")
 
@@ -710,6 +820,9 @@ class Studio(QWidget):
         self.record_button.setText("Stop" if recording else "Record")
         variant(self.record_button, "variant", "danger" if recording else "secondary")
         self.record_button.setIcon(icon("stop" if recording else "record", ROSE if recording else MUTED))
+        self.key_display.setReadOnly(self.connection is not None)
+        self.load_key_button.setEnabled(self.connection is None)
+        self.copy_key_button.setEnabled(bool(self.key_display.text().strip()))
         note = self._selected_note()
         self.journey.play.setEnabled(not recording and not live)
         self.journey.play.setText("Stop playback" if note and self.play_target is note else "Play note")

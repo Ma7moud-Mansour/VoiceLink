@@ -8,7 +8,10 @@ import io
 import math
 import os
 import select
+import shutil
 import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -108,48 +111,128 @@ def mitm_handshake_pair(left, hello_a, right, hello_b, mitm_key, mitm_private):
     return session_a, session_b
 
 
+def _parse_riff_wav(raw):
+    """Parse PCM, IEEE-Float, and WAVE_FORMAT_EXTENSIBLE RIFF WAV files into float mono samples."""
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return None
+    pos = 12
+    fmt = None
+    data = None
+    while pos + 8 <= len(raw):
+        chunk_id = raw[pos:pos + 4]
+        chunk_size, = struct.unpack_from("<I", raw, pos + 4)
+        body_start = pos + 8
+        body_end = min(len(raw), body_start + chunk_size)
+        if chunk_id == b"fmt " and body_end - body_start >= 16:
+            fmt = raw[body_start:body_end]
+        elif chunk_id == b"data":
+            data = raw[body_start:body_end]
+        pos = body_start + chunk_size + (chunk_size & 1)
+    if fmt is None or data is None:
+        return None
+    tag, channels, rate, _byte_rate, block_align, bits = struct.unpack_from("<HHIIHH", fmt, 0)
+    if tag == 0xFFFE and len(fmt) >= 40:
+        tag, = struct.unpack_from("<H", fmt, 24)
+    if tag not in (1, 3) or channels < 1 or rate <= 0 or bits not in (8, 16, 24, 32, 64):
+        return None
+    bytes_per_sample = bits // 8
+    frame_bytes = max(block_align, channels * bytes_per_sample)
+    max_frames = min(len(data) // frame_bytes, rate * 60)
+    if max_frames <= 0:
+        return None
+    clipped = data[:max_frames * frame_bytes]
+
+    # Decode interleaved samples into normalized [-1.0, 1.0] mono floats
+    if tag == 1 and bits == 16:
+        arr = array.array("h")
+        arr.frombytes(clipped)
+        if sys.byteorder == "big":
+            arr.byteswap()
+        if channels == 1:
+            return rate, [s / 32768.0 for s in arr]
+        return rate, [sum(arr[i:i + channels]) / (channels * 32768.0) for i in range(0, len(arr), channels)]
+    if tag == 1 and bits == 8:
+        if channels == 1:
+            return rate, [(b - 128) / 128.0 for b in clipped]
+        return rate, [sum(clipped[i:i + channels]) / (channels * 128.0) - 1.0
+                      for i in range(0, len(clipped), channels)]
+    if tag == 1 and bits == 24:
+        mono = []
+        step = channels * 3
+        for off in range(0, len(clipped), step):
+            acc = 0.0
+            for ch in range(channels):
+                p = off + ch * 3
+                val = int.from_bytes(clipped[p:p + 3], "little", signed=True)
+                acc += val / 8388608.0
+            mono.append(acc / channels)
+        return rate, mono
+    if tag == 1 and bits == 32:
+        arr = array.array("i")
+        arr.frombytes(clipped)
+        if sys.byteorder == "big":
+            arr.byteswap()
+        if channels == 1:
+            return rate, [s / 2147483648.0 for s in arr]
+        return rate, [sum(arr[i:i + channels]) / (channels * 2147483648.0) for i in range(0, len(arr), channels)]
+    if tag == 3 and bits in (32, 64):
+        code = "f" if bits == 32 else "d"
+        arr = array.array(code)
+        arr.frombytes(clipped)
+        if sys.byteorder == "big":
+            arr.byteswap()
+        if channels == 1:
+            return rate, list(arr)
+        return rate, [sum(arr[i:i + channels]) / channels for i in range(0, len(arr), channels)]
+    return None
+
+
+def _ffmpeg_to_voicelink_wav(raw):
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return None
+    proc = subprocess.run(
+        [exe, "-v", "error", "-i", "pipe:0", "-t", "60", "-ac", "1", "-ar", str(RATE),
+         "-acodec", "pcm_s16le", "-f", "wav", "pipe:1"],
+        input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if proc.returncode == 0 and proc.stdout:
+        return proc.stdout
+    return None
+
+
 def normalize_wav_bytes(raw):
-    """Convert any uncompressed 16-bit PCM WAV to mono 16 kHz 16-bit VoiceLink WAV."""
+    """Convert PCM, Float32/64, 24-bit, Extensible, or ffmpeg-readable audio to 16 kHz mono WAV."""
     try:
         return raw, samples(raw)
     except ValueError:
         pass
-    try:
-        with wave.open(io.BytesIO(raw), "rb") as audio:
-            channels = audio.getnchannels()
-            width = audio.getsampwidth()
-            rate = audio.getframerate()
-            frames = audio.getnframes()
-            if width != 2 or channels < 1 or rate <= 0 or frames <= 0:
-                raise ValueError("Choose an uncompressed 16-bit PCM WAV file.")
-            pcm_raw = audio.readframes(min(frames, rate * 60))
-    except (wave.Error, EOFError) as error:
-        raise ValueError("Invalid WAV file.") from error
-    arr = array.array("h")
-    arr.frombytes(pcm_raw[:len(pcm_raw) - (len(pcm_raw) % (2 * channels))])
-    if sys.byteorder == "big":
-        arr.byteswap()
-    if channels > 1:
-        mono = array.array("h", (sum(arr[i:i + channels]) // channels for i in range(0, len(arr), channels)))
-    else:
-        mono = arr
+    parsed = _parse_riff_wav(raw)
+    if parsed is None:
+        converted = _ffmpeg_to_voicelink_wav(raw)
+        if converted is not None:
+            return converted, samples(converted)
+        if raw[:4] != b"RIFF":
+            raise ValueError("File is not a real WAV (may be M4A/MP3/OGG). Convert to WAV or click 'Use captured'.")
+        raise ValueError("Unsupported compressed WAV codec. Export as PCM WAV or click 'Use captured'.")
+    rate, mono = parsed
     if rate != RATE:
-        out_len = max(1, int(len(mono) * RATE / rate))
-        out_len = min(out_len, RATE * 60)
+        out_len = max(1, min(RATE * 60, int(len(mono) * RATE / rate)))
         scale = rate / RATE
         max_idx = len(mono) - 1
-        resampled = array.array("h")
+        resampled = []
         for i in range(out_len):
             pos = i * scale
             idx = int(pos)
             frac = pos - idx
             s0 = mono[idx]
             s1 = mono[min(idx + 1, max_idx)]
-            resampled.append(int(s0 + (s1 - s0) * frac))
+            resampled.append(s0 + (s1 - s0) * frac)
         mono = resampled
+    out = array.array("h", (max(-32768, min(32767, int(round(s * 32767.0)))) for s in mono))
     if sys.byteorder == "big":
-        mono.byteswap()
-    pcm = mono.tobytes()
+        out.byteswap()
+    pcm = out.tobytes()
     return make_wav(pcm), pcm
 
 

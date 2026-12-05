@@ -674,3 +674,32 @@ class DesktopTests(unittest.TestCase):
                 release.set()
             self.wait_for(lambda: a2.studio.live_input is None and b2.studio.live_output is None,
                           "Live replacement stream did not stop")
+
+    def test_endpoint_key_file_and_hex_text_input(self):
+        from endpoint import create_key, format_key_hex, read_key
+        from studio import Settings, SettingsDialog
+
+        key_path = self.folder / "shared.key"
+        create_key(key_path)
+        key = read_key(key_path)
+        expected_hex = format_key_hex(key)
+
+        sender, receiver = self.window(), self.window()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(key_path), "")):
+            sender.studio.load_key_button.click()
+        self.assertEqual(sender.studio.key_display.text(), expected_hex)
+        self.assertTrue(sender.studio.copy_key_button.isEnabled())
+
+        # Receiver pastes the hex key directly without any key file
+        dialog = SettingsDialog(receiver.studio, Settings(role="B"))
+        dialog.key_text.setText("not-a-valid-key")
+        dialog._validate()
+        self.assertFalse(dialog.result())
+        self.assertIn("64-character hex", dialog.error.text())
+
+        dialog.key_text.setText(expected_hex)
+        dialog._validate()
+        self.assertTrue(dialog.result())
+        self.assertEqual(dialog.key, key)
+        self.assertEqual(dialog.settings.key_hex, expected_hex)
+        self.assertEqual(dialog.settings.key_path, "")

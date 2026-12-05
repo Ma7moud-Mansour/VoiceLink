@@ -35,6 +35,34 @@ def read_key(path):
     return key
 
 
+def format_key_hex(key):
+    if len(key) != 32:
+        raise ValueError("Endpoint key must be 32 bytes.")
+    return key.hex()
+
+
+def parse_key_text(text):
+    import base64
+
+    cleaned = "".join(text.split()).replace("-", "")
+    if not cleaned:
+        raise ValueError("Enter a 64-character hex key or choose a key file.")
+    if len(cleaned) == 64:
+        try:
+            key = bytes.fromhex(cleaned)
+            if len(key) == 32:
+                return key
+        except ValueError:
+            pass
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+        if len(raw) == 32:
+            return raw
+    except (ValueError, OSError):
+        pass
+    raise ValueError("Enter a valid 64-character hex key (32 bytes).")
+
+
 def measure_peaks(pcm, columns=96):
     amplitude = array.array("h", pcm)
     if sys.byteorder == "big":
