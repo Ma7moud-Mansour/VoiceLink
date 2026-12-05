@@ -1,3 +1,25 @@
+Silent Passive MITM, Live Active MITM, Hex Key & Keyless RSA-MITM on Windows (2026-12-05, Africa/Cairo)
+Command: python -X utf8 -m unittest -v
+Result: 30 tests passed in 16.475s (18 unit tests + 12 integration tests).
+
+PASS  Silent Passive MITM intercepted A <-> B voice notes and live PCM without
+      any consent checkbox on A or notification on B. Keyless authenticated
+      mode reported Confidentiality held (HMAC-SHA256 & RSA-3072-OAEP failed).
+      Compromised-PSK and Unauthenticated RSA modes played raw ciphertext noise
+      first, then switched live to clear recovered speech on Decrypt.
+PASS  Live Active MITM verified all three modes: Tamper Ciphertext flipped one
+      ciphertext byte and B rejected at HMAC-SHA256 without releasing audio;
+      Splice/Cut modified sender voice notes (50.0 s kept) and reversed live
+      PCM blocks continuously; Replace with Sender WAV substituted both notes
+      and live PCM blocks in real time.
+PASS  Endpoint key loaded from .key file displayed 64-character hex on screen
+      in Voice Studio; Receiver validated pasted 64-character hex directly
+      without a file and rejected invalid hex strings.
+PASS  Unauthenticated RSA mode enabled M to execute both Passive (Noise ->
+      Decrypt) and Active (Splice & Live) attacks with zero key loaded on M.
+PASS  WAV normalizer converted 8/16/24-bit PCM, 32-bit IEEE Float,
+      WAVE_FORMAT_EXTENSIBLE, stereo and 44.1/48 kHz WAVs to 16 kHz mono.
+
 A’s live microphone sharing on Windows (2026-12-03, Africa/Cairo)
 Command: python -X utf8 -m unittest -v
 Result: 26 tests passed.

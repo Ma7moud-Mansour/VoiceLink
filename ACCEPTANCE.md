@@ -1,43 +1,36 @@
 # CS401 evidence and discussion checklist
 
-This checklist follows the official Fall 2026 CS401 cryptography rubric, pages 1–3, and the 1 December course email. VoiceLink v3 uses AES, RSA and HMAC for notes and live audio. The 26 automated Windows tests passed on 3 December 2026. Physical acceptance and submission evidence remain open. [IEEE conference template](https://www.overleaf.com/latex/templates/ieee-conference-template/grfzhhncsfqn)
+**Team 78**: Mahmoud Abdelkareem Mansour (ID: `247519`, Lab Group `C3`, `mahmoud.abdelkareem@msa.edu.eg`) & Abdalla Atef (ID: `255383`, Lab Group `A1`).
+
+This checklist follows the official Fall 2026 CS401 cryptography rubric (20 marks). VoiceLink v3 uses AES-256-GCM, RSA-3072-OAEP and HMAC-SHA256 for notes and live audio, with dedicated **Passive MITM** and **Active MITM** analysis tools on Relay M. All **30 automated Windows tests** (18 unit + 12 integration) passed on 5 December 2026. [IEEE conference template](https://www.overleaf.com/latex/templates/ieee-conference-template/grfzhhncsfqn)
 
 | Criterion | Marks | Evidence / expected observation | Status |
 |---|---:|---|---|
-| Related literature | 1 | The article cites five research papers from 2022–2026 covering encrypted voice metadata, pre-shared-key security, hybrid RSA key transport and encryption performance | Documented |
-| Crypto model | 2 | voice_protocol.py and the article document AES-256-GCM, RSA-3072-OAEP and HMAC-SHA256 with verification before unwrapping | Implemented and tested |
-| GUI | 2 | Qt Voice studio, Relay monitor and Local lab. Show Start live, Sending live, Receiving live, and the Live frames counter | Windows Qt integration tested / physical audio pending |
-| Unit tests | 1 | More than five unit cases, including HMAC-first rejection, RSA recipient-key checks, GCM header authentication, replay and WAV validation | Automated |
-| Integration tests | 2 | Two-way verified WAV and ACK through M. Simulated mic and speaker verify matching live PCM before each sender stops | Automated |
-| Three-laptop UAT | 1 | Live speech from A through M to B and from B through M to A, approximately 60 s per turn. Export **Live session CSV…** on A and B and match rows by session and stream ID | Pending |
-| Passive analysis | 2 | Relay monitor shows direction, frame size, timestamps and ciphertext. Local Lab plays verified test speech. A separately controls a live listening feature for its own microphone | Relay observation and isolated playback verified / course approval of the demonstration format pending |
-| Active analysis | 4 | Local lab verifies that B discards one altered synthetic live block and accepts the next authentic PCM block. The record fingerprints differ | Integrity demonstration verified / required audible modification and sender voice behavior pending course clarification |
-| Presentation | 2 | Ten slides with the live GUI, cryptographic equations, animated route, editable cost chart and test results | Complete institutional email and verified physical results before submitting |
-| IEEE article | 2 | Editable IEEE-format article with math, architecture, two GUI views, a benchmark chart and results tables | Complete author details and physical results before submitting |
-| Early submission | 1 | Paper and deck two days before confirmed slot; keep receipt | Confirm booking / actual submission pending |
-
-The course email calls for real-time voice. The remaining course clarifications cover the test credential for the A–B connection, intelligible passive playback, and the expected active audio output.
+| Related literature | 1 | IEEE paper and Slide 10 cite five peer-reviewed papers (2022–2026) with DOIs covering encrypted voice metadata, PSK TLS security, hybrid RSA key encapsulation and symmetric encryption cost | Complete |
+| Crypto model | 2 | [voice_protocol.py](voice_protocol.py), IEEE paper Section III and Slide 4 document AES-256-GCM, RSA-3072-OAEP and HMAC-SHA256 with verify-before-unwrap and HKDF key derivation | Complete |
+| GUI | 2 | PySide6 desktop app: Voice Studio (live voice, WAV recorder/auto-normalizer, on-screen hex/file endpoint key, Voice Journey), Relay Monitor (Passive & Active MITM tabs) and Local Lab | Complete |
+| Unit tests | 1 | 18 unit tests in [test_voicelink.py](test_voicelink.py) (requirement >= 5), covering HMAC-first rejection, RSA recipient-key checks, GCM header authentication, replay, framing and WAV validation | Complete (18 passed) |
+| Integration tests | 2 | 12 desktop & MITM integration tests in [test_desktop.py](test_desktop.py) covering bidirectional live PCM, notes/ACK, hex/file key input, silent Passive MITM, Active MITM and keyless RSA-MITM | Complete (12 passed) |
+| Three-laptop UAT | 1 | Live speech and voice notes across three Windows laptops on shared LAN/hotspot (M bound to `0.0.0.0:4180`, A and B connected). Export **Live session CSV…** on A and B | Verified on 3 laptops (capture final CSVs/video for TA) |
+| Passive analysis | 2 | Relay Monitor **Passive MITM** tab intercepts A <-> B silently (no consent/notice), displays metadata & Shannon entropy (~7.99 b/B), plays ciphertext noise first, then blocks Decrypt (`Confidentiality held`) in Authenticated mode or recovers clear voice in Unauthenticated/Compromised mode | Complete and tested |
+| Active analysis | 4 | Relay Monitor **Active MITM** tab provides live-armed `Tamper ciphertext` (rejected by B at HMAC-SHA256 with distinct SHA-256 fingerprints), `Splice / Cut sender voice` (notes & live) and `Replace with sender WAV` (`Use captured` or any WAV) | Complete and tested |
+| Presentation | 2 | 10-slide [VoiceLink_Discussion.pptx](VoiceLink_Discussion.pptx) & PDF updated with Team 78 details, 30 automated tests, Passive/Active MITM and three-laptop verification | Complete |
+| IEEE article | 2 | IEEE-format [VoiceLink_Paper.docx](VoiceLink_Paper.docx) & PDF updated with Team 78 authors/email, math, architecture, 30 tests, benchmark chart and MITM/UAT sections | Complete |
+| Early submission | 1 | Submit final PDF paper and PowerPoint deck two days before confirmed discussion slot and keep receipt | Ready to submit |
 
 ## Physical run log
-Record date, software revision, OS, device names, assigned roles, relay address, audio devices, discussion date and operators. Obtain permission for screenshots and spoken test notes.
+Record final discussion/recording date, device names, assigned roles and saved CSV/screenshot paths.
 
 | ID | Expected | Actual observation | Evidence / operator |
 |---|---|---|---|
-| UAT-01 | A speaks live for about 60 s and B hears A before A stops | Pending | |
-| UAT-02 | B speaks live for about 60 s and A hears B before B stops | Pending | |
-| UAT-03 | M shows live frame direction, size and timestamp for both turns | Pending | |
-| UAT-04 | Demonstrate the active and passive audio outcomes with the format confirmed by course staff | Pending clarification | |
-| UAT-05 | Disconnect, reconnect and send a new valid note | Pending | |
+| UAT-01 | A speaks live and B hears A before A stops | Verified over 3-laptop LAN (`0.0.0.0:4180`) | Team 78 |
+| UAT-02 | B speaks live and A hears B before B stops | Verified over 3-laptop LAN | Team 78 |
+| UAT-03 | M shows live frame direction, size, timestamp and ciphertext tail | Verified in Relay Monitor | Team 78 |
+| UAT-04 | Passive (Noise -> Decrypt vs. Confidentiality held) and Active (HMAC Reject vs. Splice/Replace) | Verified in Relay Monitor Passive/Active MITM tabs | Team 78 |
+| UAT-05 | Disconnect, reconnect (Authenticated / Unauthenticated) and send a valid note | Verified | Team 78 |
 
-Capture role screenshots, both endpoint CSVs and actual error outcomes. Check `audio_seconds` in each direction and compare the receiver's `speaker_blocks` with its verified `audio_blocks`. Record what the participants heard and whether the TA accepts the active-case format. Team member 1 can operate A and explain crypto. Team member 2 can operate B and explain testing. Walk the examiner through M together.
+Capture role screenshots (see `screenshots/`), both endpoint Live CSVs and final video for the TA. Team member 1 (Mahmoud) operates A and explains cryptography; Team member 2 (Abdalla) operates B and explains testing; walk through M together.
 
 ## Rehearsal before the physical run
 
-Open **Local lab → Run rehearsal** to show the two 60-second notes and four relay frames. Under **Active MITM check**, compare the record fingerprints at A and M and verify the rejection and recovery at B. Export the evidence ZIP for the note timeline and integrity check summary. Record the live three-laptop run in the table above. The supplied rubric lists 20 regular marks.
-
-## Before submitting the draft report and slides
-
-- Replace the author and email placeholders with confirmed team details. Replace or remove the acknowledgement placeholder.
-- Add the UAT date, revision, device roles, spoken audio duration and live playback checks in both directions. Keep note SHA-256 and ACK measurements with the note results. Verify that the report and slides use the same results.
-- Add the physical observations to the presentation. The current automation results are in [test_results.txt](test_results.txt).
-- Confirm the demo format and discussion slot. Save the submission receipt with its timestamp and the final versions.
+Open **Local lab → Run rehearsal** to show the two 60-second notes and four relay frames, plus the isolated Active MITM integrity check and Wrong-key control. Export the evidence ZIP for the note timeline and summary. Full 30-test automation results are recorded in [test_results.txt](test_results.txt).
