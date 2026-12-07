@@ -5,3 +5,4 @@ __pycache__/
 *.wav
 !/assets/passive_demo.wav
 *.pyc
+wifi_passwords.txt

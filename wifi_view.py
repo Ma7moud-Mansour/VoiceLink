@@ -8,18 +8,45 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QFormLayout, QHBoxLayout, QHeaderView,
-    QLineEdit, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QHBoxLayout, QHeaderView, QLineEdit,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_theme import AMBER, MINT, ROSE, action, badge, icon, label, panel, set_badge, variant
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Text file containing your Wi-Fi passwords (one per line, lines starting with # are ignored).
+WIFI_PASSWORDS_FILE = Path(__file__).resolve().with_name("wifi_passwords.txt")
+
+
+def load_wifi_passwords(path=WIFI_PASSWORDS_FILE):
+    """Load candidate Wi-Fi passwords from a text file (one password per line)."""
+    file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Password file not found: {file_path.name}")
+    passwords = []
+    seen = set()
+    for line_no, raw_line in enumerate(file_path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not 8 <= len(line) <= 64:
+            raise ValueError(
+                f"Password on line {line_no} of {file_path.name} has {len(line)} characters (must be 8 to 64)."
+            )
+        if line not in seen:
+            seen.add(line)
+            passwords.append(line)
+    if not passwords:
+        raise ValueError(f"Add at least one password to {file_path.name} (one per line).")
+    return passwords
 
 
 @dataclass(frozen=True)
@@ -128,12 +155,13 @@ def current_wifi_status():
     return ssid, state, signal, get_local_ipv4()
 
 
-def build_wlan_profile(ssid, password, auth_label=""):
+def build_wlan_profile(ssid, password, auth_label="", encryption_label="", *, profile_name=None):
     """Build a standard Windows WLAN XML profile for a single manual network connection."""
     ssid = ssid.strip()
     if not ssid:
         raise ValueError("Enter a Wi-Fi network name (SSID).")
     ssid_xml = escape(ssid)
+    profile_name_xml = escape(profile_name if profile_name is not None else ssid)
     ssid_hex = ssid.encode("utf-8").hex().upper()
     upper_auth = (auth_label or "").upper()
     if not password:
@@ -141,8 +169,13 @@ def build_wlan_profile(ssid, password, auth_label=""):
         enc = "none"
         key_block = ""
     else:
-        auth = "WPA3SAE" if ("WPA3" in upper_auth and "WPA2" not in upper_auth) else "WPA2PSK"
-        enc = "AES"
+        if "WPA3" in upper_auth and "WPA2" not in upper_auth:
+            auth = "WPA3SAE"
+        elif "WPA" in upper_auth and "WPA2" not in upper_auth:
+            auth = "WPAPSK"
+        else:
+            auth = "WPA2PSK"
+        enc = "TKIP" if encryption_label.strip().upper() == "TKIP" else "AES"
         key_block = (
             "      <sharedKey>\n"
             "        <keyType>passPhrase</keyType>\n"
@@ -153,7 +186,7 @@ def build_wlan_profile(ssid, password, auth_label=""):
     return (
         '<?xml version="1.0"?>\n'
         '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">\n'
-        f"  <name>{ssid_xml}</name>\n"
+        f"  <name>{profile_name_xml}</name>\n"
         "  <SSIDConfig>\n"
         "    <SSID>\n"
         f"      <hex>{ssid_hex}</hex>\n"
@@ -176,8 +209,9 @@ def build_wlan_profile(ssid, password, auth_label=""):
     )
 
 
-def connect_wifi(ssid, password, auth_label=""):
-    profile_xml = build_wlan_profile(ssid, password, auth_label)
+def connect_wifi(ssid, password, auth_label="", encryption_label="", timeout=8.0):
+    ssid = ssid.strip()
+    profile_xml = build_wlan_profile(ssid, password, auth_label, encryption_label)
     fd, path = tempfile.mkstemp(prefix="voicelink-wifi-", suffix=".xml")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -191,17 +225,32 @@ def connect_wifi(ssid, password, auth_label=""):
             os.remove(path)
         except OSError:
             pass
-    code, out, err = _run_netsh("connect", f"name={ssid}", f"ssid={ssid}")
+    code, out, err = _run_netsh("connect", f"name={ssid}")
     if code != 0:
         detail = (err or out).strip().splitlines()
         raise RuntimeError(detail[-1] if detail else "Could not initiate Wi-Fi connection.")
-    deadline = time.monotonic() + 8.0
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         cur_ssid, state, signal, ipv4 = current_wifi_status()
         if state.lower() == "connected" and cur_ssid == ssid:
             return cur_ssid, state, signal, ipv4
         time.sleep(0.5)
     return current_wifi_status()
+
+
+def connect_wifi_with_passwords(ssid, passwords, auth_label="", encryption_label="", on_attempt=None):
+    """Try connecting to ssid with each password in order until one succeeds."""
+    last_status = None
+    total = len(passwords)
+    for index, password in enumerate(passwords, 1):
+        if on_attempt is not None:
+            on_attempt(index, total)
+        status = connect_wifi(ssid, password, auth_label, encryption_label)
+        cur_ssid, state, _, _ = status
+        if state.lower() == "connected" and cur_ssid == ssid.strip():
+            return status
+        last_status = status
+    return last_status if last_status is not None else current_wifi_status()
 
 
 def disconnect_wifi():
@@ -217,7 +266,6 @@ class WifiPanel(QWidget):
         super().__init__()
         self.events = queue.Queue()
         self.networks = []
-        self.selected_auth = ""
         self.busy = False
 
         body = QVBoxLayout(self)
@@ -262,8 +310,7 @@ class WifiPanel(QWidget):
         list_box.setContentsMargins(17, 14, 17, 14)
         list_box.setSpacing(10)
         list_box.addWidget(label("Available Wi-Fi networks", "heading"))
-        list_box.addWidget(label("Click any network below to fill its SSID, then enter its password to connect.",
-                                 "muted", True))
+        list_box.addWidget(label("Select a network, then click Connect Wi-Fi.", "muted", True))
         self.table = QTableWidget(0, 3)
         self.table.setAccessibleName("Available Wi-Fi networks")
         self.table.setHorizontalHeaderLabels(["Network (SSID)", "Security", "Signal"])
@@ -279,7 +326,7 @@ class WifiPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
-        self.table.itemSelectionChanged.connect(self._on_network_selected)
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
         list_box.addWidget(self.table, 1)
         split.addWidget(list_card, 6)
 
@@ -292,26 +339,13 @@ class WifiPanel(QWidget):
         form_box.addWidget(label("Connect all three laptops (A, M, B) to the same Wi-Fi network or hotspot.",
                                  "muted", True))
 
-        fields = QFormLayout()
-        fields.setHorizontalSpacing(14)
-        fields.setVerticalSpacing(10)
+        form_box.addWidget(label("NETWORK NAME (SSID)", "caption"))
         self.ssid_input = QLineEdit()
-        self.ssid_input.setPlaceholderText("Select from list or type SSID")
-        self.password_input = QLineEdit()
-        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_input.setPlaceholderText("Enter Wi-Fi password (blank if Open)")
-        self.password_input.returnPressed.connect(self._connect)
-        fields.addRow("SSID", self.ssid_input)
-        fields.addRow("Password", self.password_input)
-        form_box.addLayout(fields)
+        self.ssid_input.setPlaceholderText("Select a network or type its name")
+        self.ssid_input.setAccessibleName("Wi-Fi network name")
+        form_box.addWidget(self.ssid_input)
 
-        self.show_password = QCheckBox("Show password")
-        self.show_password.toggled.connect(
-            lambda checked: self.password_input.setEchoMode(
-                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
-            )
-        )
-        form_box.addWidget(self.show_password)
+        self.ssid_input.returnPressed.connect(self._connect)
 
         self.connect_button = action("Connect Wi-Fi", "primary", "wifi")
         self.connect_button.clicked.connect(self._connect)
@@ -341,6 +375,15 @@ class WifiPanel(QWidget):
         self.scan_button.setEnabled(not busy)
         self.connect_button.setEnabled(not busy)
         self.disconnect_button.setEnabled(not busy)
+        self.ssid_input.setEnabled(not busy)
+
+    def _on_selection_changed(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows or rows[0].row() >= len(self.networks):
+            return
+        network = self.networks[rows[0].row()]
+        if self.ssid_input.text().strip() != network.ssid:
+            self.ssid_input.setText(network.ssid)
 
     def _notify(self, text, look="hint"):
         self.feedback.setText(text)
@@ -350,17 +393,6 @@ class WifiPanel(QWidget):
         if self.current_ip:
             QApplication.clipboard().setText(self.current_ip)
             self._notify(f"Copied IPv4 address {self.current_ip} to clipboard.")
-
-    def _on_network_selected(self):
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
-            return
-        idx = rows[0].row()
-        if 0 <= idx < len(self.networks):
-            net = self.networks[idx]
-            self.ssid_input.setText(net.ssid)
-            self.selected_auth = net.auth
-            self.password_input.setFocus()
 
     def _apply_status(self, ssid, state, signal, ipv4):
         self.current_ip = ipv4
@@ -399,18 +431,43 @@ class WifiPanel(QWidget):
         if self.busy:
             return
         ssid = self.ssid_input.text().strip()
-        password = self.password_input.text()
         if not ssid:
-            self._notify("Select a Wi-Fi network or enter its SSID first.", "error")
+            self._notify("Select a Wi-Fi network or type its name first.", "error")
             return
+        network = next((n for n in self.networks if n.ssid == ssid), None)
+        auth_label = network.auth if network else "WPA2-Personal"
+        enc_label = network.encryption if network else ""
+        auth = auth_label.strip().casefold()
+        encryption = enc_label.strip().casefold()
+        if "enterprise" in auth or "wep" in encryption:
+            self._notify("Select a personal Wi-Fi network or an open network.", "error")
+            return
+        if auth == "open":
+            passwords = [""]
+        else:
+            try:
+                passwords = load_wifi_passwords()
+            except (OSError, ValueError) as error:
+                self._notify(str(error), "error")
+                return
         self._set_busy(True)
         set_badge(self.status_badge, "Connecting…", "warm")
         self._notify(f"Connecting to {ssid}…")
-        auth_label = self.selected_auth
 
         def worker():
             try:
-                status = connect_wifi(ssid, password, auth_label)
+                if auth == "open":
+                    status = connect_wifi(ssid, "", auth_label, enc_label)
+                else:
+                    status = connect_wifi_with_passwords(
+                        ssid,
+                        passwords,
+                        auth_label,
+                        enc_label,
+                        on_attempt=lambda i, total: self.events.put(
+                            ("progress", f"Connecting to {ssid} (trying password {i}/{total})…")
+                        ),
+                    )
                 self.events.put(("connect_ok", (ssid, status)))
             except Exception as error:
                 self.events.put(("error", str(error)))
@@ -454,6 +511,8 @@ class WifiPanel(QWidget):
             kind, value = self.events.get_nowait()
             if kind == "status":
                 self._apply_status(*value)
+            elif kind == "progress":
+                self._notify(value)
             elif kind == "scan_ok":
                 nets, status = value
                 self._set_busy(False)
