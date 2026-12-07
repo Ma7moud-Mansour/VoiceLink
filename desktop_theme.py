@@ -216,6 +216,12 @@ def icon(name, color=MINT, size=18):
         p.drawRoundedRect(QRectF(4, 5, 16, 12), 3, 3)
         path((8, 17), (8, 20), (12, 17))
         path((7, 11), (9, 11), (10.5, 8.5), (13, 13.5), (14.5, 11), (17, 11))
+    elif name == "wifi":
+        p.drawArc(QRectF(2.5, 5.5, 19, 19), 40 * 16, 100 * 16)
+        p.drawArc(QRectF(6, 9, 12, 12), 40 * 16, 100 * 16)
+        p.drawArc(QRectF(9.5, 12.5, 5, 5), 40 * 16, 100 * 16)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QRectF(10.8, 17.5, 2.4, 2.4))
     p.end()
     return QIcon(pixmap)
 

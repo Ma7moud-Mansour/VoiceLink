@@ -13,11 +13,13 @@ from desktop_theme import BG, INK, MINT, MUTED, STYLE, action, badge, icon, labe
 from endpoint import Clip
 from lab import synthetic_wav
 from studio import Studio
+from wifi_view import WifiPanel
 
 PAGES = (
     ("Voice studio", "Stream encrypted live audio or exchange voice notes.", "wave"),
-    ("Relay monitor", "Run the keyless relay and inspect the traffic it forwards.", "relay"),
+    ("Relay monitor", "Run the TCP relay and inspect Passive and Active MITM traffic.", "relay"),
     ("Local lab", "Rehearse the full exchange and collect evidence on one computer.", "lab"),
+    ("Connect Wi-Fi", "Scan available Wi-Fi networks and connect this laptop to the LAN.", "wifi"),
 )
 
 
@@ -33,6 +35,7 @@ class VoiceLinkWindow(QMainWindow):
         self.studio = Studio()
         self.relay = RelayMonitor()
         self.lab = LocalLab()
+        self.wifi = WifiPanel()
         self.studio.state_changed.connect(self._studio_status)
         self.studio.rehearsal_requested.connect(lambda: self.show_page(2))
         self.lab.sample_requested.connect(self._load_sample)
@@ -61,7 +64,7 @@ class VoiceLinkWindow(QMainWindow):
         header.addWidget(self.connection)
         canvas.addLayout(header)
         self.pages = QStackedWidget()
-        for page in (self.studio, self.relay, self.lab):
+        for page in (self.studio, self.relay, self.lab, self.wifi):
             self.pages.addWidget(page)
         canvas.addWidget(self.pages, 1)
         shell.addWidget(main, 1)
@@ -127,6 +130,8 @@ class VoiceLinkWindow(QMainWindow):
         self.subtitle.setText(subtitle)
         self.status.setVisible(index == 0)
         self.connection.setVisible(index == 0)
+        if index == 3 and not self.wifi.networks and not self.wifi.busy:
+            self.wifi.scan_networks()
 
     def _studio_status(self, text, tone, role):
         set_badge(self.status, text, tone)
@@ -156,6 +161,7 @@ class VoiceLinkWindow(QMainWindow):
         self.studio.shutdown()
         self.lab.shutdown()
         self.relay.shutdown()
+        self.wifi.shutdown()
         super().closeEvent(event)
 
 

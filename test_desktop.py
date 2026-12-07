@@ -785,3 +785,46 @@ class DesktopTests(unittest.TestCase):
                 release.set()
             self.wait_for(lambda: a.studio.live_input is None and b.studio.live_output is None,
                           "Live stream did not stop cleanly")
+
+    def test_wifi_panel_parses_networks_and_builds_profile(self):
+        from wifi_view import WifiNetwork, build_wlan_profile, parse_netsh_networks
+
+        sample = (
+            "SSID 1 : Campus_Lab\n"
+            "    Authentication          : WPA2-Personal\n"
+            "    Encryption              : CCMP\n"
+            "    BSSID 1                 : 11:22:33:44:55:66\n"
+            "         Signal             : 45%\n"
+            "    BSSID 2                 : 11:22:33:44:55:67\n"
+            "         Signal             : 82%\n"
+            "SSID 2 : MyHotspot\n"
+            "    Authentication          : WPA2-Personal\n"
+            "    Encryption              : CCMP\n"
+            "    BSSID 1                 : aa:bb:cc:dd:ee:ff\n"
+            "         Signal             : 95%\n"
+            "SSID 3 : OpenGuest\n"
+            "    Authentication          : Open\n"
+            "    Encryption              : None\n"
+            "    BSSID 1                 : 22:33:44:55:66:77\n"
+            "         Signal             : 60%\n"
+        )
+        nets = parse_netsh_networks(sample)
+        self.assertEqual([n.ssid for n in nets], ["MyHotspot", "Campus_Lab", "OpenGuest"])
+        self.assertEqual([n.signal for n in nets], [95, 82, 60])
+
+        xml_wpa = build_wlan_profile("MyHotspot", "pass&<123>", "WPA2-Personal")
+        self.assertIn("<authentication>WPA2PSK</authentication>", xml_wpa)
+        self.assertIn("<keyMaterial>pass&amp;&lt;123&gt;</keyMaterial>", xml_wpa)
+        xml_open = build_wlan_profile("OpenGuest", "", "Open")
+        self.assertIn("<authentication>open</authentication>", xml_open)
+        self.assertNotIn("<sharedKey>", xml_open)
+
+        win = self.window()
+        with patch("wifi_view.scan_wifi_networks", return_value=nets), \
+             patch("wifi_view.current_wifi_status", return_value=("MyHotspot", "connected", "95%", "192.168.43.10")):
+            win.nav.button(3).click()
+            self.wait_for(lambda: win.wifi.table.rowCount() == 3, "Wi-Fi table did not populate")
+        self.assertEqual(win.title.text(), "Connect Wi-Fi")
+        self.assertEqual(win.wifi.status_badge.text(), "Connected")
+        win.wifi.table.selectRow(0)
+        self.assertEqual(win.wifi.ssid_input.text(), "MyHotspot")
