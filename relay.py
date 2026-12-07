@@ -30,6 +30,71 @@ from voice_protocol import (
 )
 
 
+DISCOVERY_PORT = 4181
+DISCOVERY_PROBE_PREFIX = b"VOICELINK_DISCOVER:"
+DISCOVERY_REPLY_PREFIX = b"VOICELINK_RELAY:"
+
+
+def get_local_ipv4():
+    """Return this machine's preferred LAN IPv4 address, or 127.0.0.1 if offline."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            return probe.getsockname()[0]
+    except OSError:
+        try:
+            host_ip = socket.gethostbyname(socket.gethostname())
+            return host_ip if host_ip and not host_ip.startswith("127.") else "127.0.0.1"
+        except OSError:
+            return "127.0.0.1"
+
+
+def start_discovery_responder(tcp_port, bind_host="0.0.0.0", discovery_port=DISCOVERY_PORT, stop=None):
+    """Answer LAN UDP discovery probes so A and B find M automatically on the same Wi-Fi."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen_host = "127.0.0.1" if bind_host in ("127.0.0.1", "localhost") else ""
+    try:
+        sock.bind((listen_host, discovery_port))
+    except OSError:
+        sock.close()
+        return None
+    sock.settimeout(0.25)
+    stop_event = stop or threading.Event()
+    reply = f"{DISCOVERY_REPLY_PREFIX.decode('ascii')}{tcp_port}".encode("ascii")
+
+    def serve():
+        try:
+            while not stop_event.is_set():
+                try:
+                    data, addr = sock.recvfrom(256)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data.startswith(DISCOVERY_PROBE_PREFIX):
+                    continue
+                raw_port = data[len(DISCOVERY_PROBE_PREFIX):].strip()
+                try:
+                    requested_port = int(raw_port)
+                except ValueError:
+                    continue
+                if requested_port in (0, tcp_port):
+                    try:
+                        sock.sendto(reply, addr)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return stop_event, sock, thread
+
+
 def close_socket(sock):
     try:
         sock.shutdown(socket.SHUT_RDWR)
@@ -647,8 +712,12 @@ if __name__ == "__main__":
     from pathlib import Path
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=4180)
+    parser.add_argument("--discovery-port", type=int, default=DISCOVERY_PORT,
+                        help="UDP port for same-Wi-Fi auto-discovery")
+    parser.add_argument("--no-discovery", action="store_true",
+                        help="Disable UDP LAN auto-discovery responder")
     parser.add_argument("--evidence", type=Path, help="Write relay evidence to a new CSV")
     parser.add_argument("--mitm-key", type=Path, help="Optional compromised 32-byte key for passive MITM demo")
     parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
@@ -662,6 +731,16 @@ if __name__ == "__main__":
         mitm_private = rsa.generate_private_key(public_exponent=RSA_EXPONENT, key_size=RSA_BITS)
     with ExitStack() as stack:
         server = stack.enter_context(socket.create_server((args.host, args.port)))
+        bound_host, bound_port = server.getsockname()[:2]
+        discovery = None
+        if not args.no_discovery:
+            discovery = start_discovery_responder(bound_port, bind_host=args.host,
+                                                  discovery_port=args.discovery_port)
+            if discovery is not None:
+                disc_stop, disc_sock, _ = discovery
+                stack.callback(disc_sock.close)
+                stack.callback(disc_stop.set)
+        lan_ip = get_local_ipv4() if args.host in ("0.0.0.0", "") else bound_host
         writer = output = None
         if args.evidence:
             output = stack.enter_context(args.evidence.open("x", newline="", encoding="utf-8"))
@@ -696,8 +775,8 @@ if __name__ == "__main__":
                         print(json.dumps({"type": "active_error", "error": str(error)}), flush=True)
 
             threading.Thread(target=read_commands, daemon=True).start()
-            host, port = server.getsockname()[:2]
-            print(json.dumps({"type": "listening", "host": host, "port": port,
+            print(json.dumps({"type": "listening", "host": bound_host, "port": bound_port,
+                              "lan_ip": lan_ip, "discovery_active": discovery is not None,
                               "mitm_key_loaded": mitm_key is not None}), flush=True)
 
             def on_frame(frame):

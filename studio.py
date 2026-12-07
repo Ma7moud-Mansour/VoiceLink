@@ -23,6 +23,7 @@ from endpoint import (
     Capture, Clip, EndpointConnection, LiveInput, LiveOutput, Playback,
     create_key, format_key_hex, measure_peaks, parse_key_text, read_key,
 )
+from relay import get_local_ipv4
 from evidence import write_csv, write_live_csv
 from listener import ListenerInvite
 from voice_protocol import LAYERS, LIVE_END, LIVE_PCM, LIVE_START, RECORD_SECONDS, SHARE_STARTED
@@ -83,12 +84,16 @@ class SettingsDialog(QDialog):
         body.setContentsMargins(21, 18, 21, 19)
         body.setSpacing(12)
         body.addWidget(label("Connect endpoint", "heading"))
-        body.addWidget(label("Choose the relay address and share the key as a file or 64-character hex text.",
-                             "muted", True))
+        body.addWidget(label(
+            f"Enter the peer's IP address (A enters B's IP, B enters A's IP). "
+            f"This laptop's IP: {get_local_ipv4()}",
+            "muted", True,
+        ))
         fields = QFormLayout()
         fields.setHorizontalSpacing(18)
         fields.setVerticalSpacing(9)
         self.host = QLineEdit(settings.host)
+        self.host.setPlaceholderText("Peer's Wi-Fi IPv4 (e.g. 192.168.1.20)")
         self.port = QLineEdit(str(settings.port))
         self.port.setAccessibleName("TCP port")
         self.port.setValidator(QIntValidator(1, 65535, self.port))
@@ -116,7 +121,7 @@ class SettingsDialog(QDialog):
         text_field.addWidget(self.key_text, 1)
         text_field.addWidget(copy_hex)
 
-        fields.addRow("Relay address", self.host)
+        fields.addRow("Peer IP address", self.host)
         fields.addRow("TCP port", self.port)
         fields.addRow("Endpoint role", self.role)
         fields.addRow("Key file", key_field)
@@ -214,10 +219,10 @@ class SettingsDialog(QDialog):
         hex_text = self.key_text.text().strip()
         unauth = self.unauth_checkbox.isChecked()
         if not host:
-            self._show_error("Enter a relay address.")
+            self._show_error("Enter the peer's IP address.")
             return
         if not unauth and not path and not hex_text:
-            self._show_error("Enter a relay address and provide a key file or hex key.")
+            self._show_error("Enter the peer's IP address and provide a key file or hex key.")
             return
         port, valid = self.port.validator().locale().toInt(self.port.text())
         if not valid or not 1 <= port <= 65535:

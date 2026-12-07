@@ -3,6 +3,7 @@ import array
 import hashlib
 import os
 import queue
+import select
 import socket
 import sys
 import threading
@@ -11,7 +12,9 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from evidence import LiveTurn, event
-from relay import close_socket
+from relay import (
+    DISCOVERY_PORT, DISCOVERY_PROBE_PREFIX, DISCOVERY_REPLY_PREFIX, close_socket, get_local_ipv4,
+)
 from voice_protocol import (
     LIMIT, LISTENER_PREFIX, LIVE_END, LIVE_FRAMES, LIVE_PCM, LIVE_START, RATE, RECORD_OVERHEAD,
     RECORD_SECONDS, SHARE_ENDED, SHARE_STARTED, Session, handshake, handshake_unauthenticated,
@@ -341,18 +344,84 @@ class LiveOutput:
             self.events.put((self, "finished", None))
 
 
+def _subnet_broadcast(ip_text):
+    parts = (ip_text or "").strip().split(".")
+    if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        if parts[0] != "127":
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+    return None
+
+
+def discover_relay(port, peer_host=None, timeout=0.35, discovery_port=DISCOVERY_PORT):
+    """Broadcast a quick UDP probe on the local Wi-Fi to detect an active VoiceLink relay M."""
+    probe = f"{DISCOVERY_PROBE_PREFIX.decode('ascii')}{port}".encode("ascii")
+    targets = []
+    is_loopback = (peer_host or "").strip().lower() in ("127.0.0.1", "localhost")
+    if is_loopback:
+        targets.append(("127.0.0.1", discovery_port))
+    targets.append(("255.255.255.255", discovery_port))
+    for candidate in (_subnet_broadcast(peer_host), _subnet_broadcast(get_local_ipv4())):
+        if candidate and (candidate, discovery_port) not in targets:
+            targets.append((candidate, discovery_port))
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        deadline = time.monotonic() + max(0.1, timeout)
+        halfway = time.monotonic() + max(0.05, timeout / 2)
+        sent_second = False
+
+        def send_probes():
+            for target in targets:
+                try:
+                    sock.sendto(probe, target)
+                except OSError:
+                    pass
+
+        send_probes()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if not sent_second and time.monotonic() >= halfway:
+                send_probes()
+                sent_second = True
+            sock.settimeout(min(remaining, 0.08))
+            try:
+                data, addr = sock.recvfrom(256)
+            except (socket.timeout, ConnectionResetError):
+                continue
+            except OSError:
+                return None
+            if data.startswith(DISCOVERY_REPLY_PREFIX):
+                raw_port = data[len(DISCOVERY_REPLY_PREFIX):].strip()
+                try:
+                    reply_port = int(raw_port)
+                except ValueError:
+                    continue
+                if 1 <= reply_port <= 65535:
+                    return addr[0], reply_port
+    finally:
+        sock.close()
+
+
 class EndpointConnection:
     """An independent TCP/crypto session with cancellation and serialized writes."""
 
-    def __init__(self, address, role, key, events, unauthenticated=False):
+    def __init__(self, address, role, key, events, unauthenticated=False,
+                 discover_relay_enabled=True, discovery_port=DISCOVERY_PORT):
         self.address = address
         self.role = role
         self.peer = "B" if role == "A" else "A"
         self._key = key
         self.unauthenticated = unauthenticated
+        self.discover_relay_enabled = discover_relay_enabled
+        self.discovery_port = discovery_port
         self.events = events
         self.session = None
         self.socket = None
+        self.transport_mode = None
+        self.connected_address = None
         self.cancelled = threading.Event()
         self._socket_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -365,10 +434,107 @@ class EndpointConnection:
     def _emit(self, kind, *data):
         self.events.put((self, kind, data))
 
+    def _try_discovered_relay(self, timeout=0.35):
+        if not self.discover_relay_enabled or self.cancelled.is_set():
+            return None
+        host, port = self.address
+        found = discover_relay(port, peer_host=host, timeout=timeout, discovery_port=self.discovery_port)
+        if not found or self.cancelled.is_set():
+            return None
+        try:
+            sock = socket.create_connection(found, timeout=5)
+            self.transport_mode = "relay"
+            self.connected_address = found
+            return sock
+        except OSError:
+            return None
+
+    def _establish_socket(self, pairing_timeout=30):
+        host, port = self.address
+        sock = self._try_discovered_relay(timeout=0.35)
+        if sock is not None:
+            return sock
+        if self.cancelled.is_set():
+            return None
+
+        deadline = time.monotonic() + pairing_timeout
+        if self.role == "B":
+            # If the target address is already listening (e.g. an explicit relay IP), connect to it.
+            try:
+                sock = socket.create_connection((host, port), timeout=0.4)
+                self.transport_mode = "relay"
+                self.connected_address = (host, port)
+                return sock
+            except OSError:
+                pass
+            if self.cancelled.is_set():
+                return None
+
+            bind_host = "127.0.0.1" if host.strip().lower() in ("127.0.0.1", "localhost") else "0.0.0.0"
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                server.bind((bind_host, port))
+                server.listen(1)
+            except OSError:
+                server.close()
+                relay_sock = self._try_discovered_relay(timeout=0.35)
+                if relay_sock is not None:
+                    return relay_sock
+                sock = socket.create_connection((host, port), timeout=5)
+                self.transport_mode = "relay"
+                self.connected_address = (host, port)
+                return sock
+
+            try:
+                next_probe = time.monotonic() + 1.0
+                while not self.cancelled.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out waiting for peer A to connect.")
+                    ready, _, _ = select.select([server], [], [], min(0.25, remaining))
+                    if server in ready:
+                        client, peer_addr = server.accept()
+                        self.transport_mode = "direct"
+                        self.connected_address = peer_addr
+                        return client
+                    if self.discover_relay_enabled and time.monotonic() >= next_probe:
+                        next_probe = time.monotonic() + 1.2
+                        relay_sock = self._try_discovered_relay(timeout=0.15)
+                        if relay_sock is not None:
+                            return relay_sock
+                return None
+            finally:
+                server.close()
+
+        # Role A: connect directly to peer B's IP, retrying while waiting for B (or M on Wi-Fi).
+        next_probe = time.monotonic() + 0.8
+        while not self.cancelled.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Could not reach peer at {host}:{port}.")
+            try:
+                sock = socket.create_connection((host, port), timeout=min(1.0, remaining))
+                self.transport_mode = "direct"
+                self.connected_address = (host, port)
+                return sock
+            except OSError:
+                if self.cancelled.is_set():
+                    return None
+                if self.discover_relay_enabled and time.monotonic() >= next_probe:
+                    next_probe = time.monotonic() + 1.2
+                    relay_sock = self._try_discovered_relay(timeout=0.15)
+                    if relay_sock is not None:
+                        return relay_sock
+                self.cancelled.wait(0.2)
+        return None
+
     def _listen(self):
         greeted = False
         try:
-            sock = socket.create_connection(self.address, timeout=5)
+            sock = self._establish_socket()
+            if sock is None:
+                return
             with self._socket_lock:
                 if self.cancelled.is_set():
                     close_socket(sock)

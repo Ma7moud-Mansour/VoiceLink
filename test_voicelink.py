@@ -1,9 +1,11 @@
 import hashlib
 import math
 import os
+import queue
 import socket
 import struct
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -15,8 +17,9 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from endpoint import Clip, EndpointConnection, discover_relay
 from evidence import STAGES, combine, event, write_csv
-from relay import accept_pair, serve_pair
+from relay import accept_pair, serve_pair, start_discovery_responder
 from voice_protocol import (
     GCM_TAG_BYTES, HEADER, HELLO_BYTES, HMAC_BYTES, LAYERS, LIMIT, LIVE_BYTES, LIVE_END, LIVE_PCM,
     LIVE_START, MAGIC, NONCE_BYTES,
@@ -209,6 +212,120 @@ class ProtocolTests(unittest.TestCase):
             report = summary.read_text(encoding="utf-8")
             self.assertIn("A → M → B | 1 | 1 | 12.0 ms", report)
             self.assertIn("B → M → A | 1 | 0 |", report)
+
+    def test_direct_p2p_connection_without_relay(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        events_a, events_b = queue.Queue(), queue.Queue()
+        conn_a = EndpointConnection(("127.0.0.1", port), "A", self.key, events_a, discover_relay_enabled=False)
+        conn_b = EndpointConnection(("127.0.0.1", port), "B", self.key, events_b, discover_relay_enabled=False)
+        conn_b.start()
+        conn_a.start()
+        try:
+            seen_a, seen_b = set(), set()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and ("connected" not in seen_a or "connected" not in seen_b):
+                for q, seen in ((events_a, seen_a), (events_b, seen_b)):
+                    try:
+                        _, kind, _ = q.get(timeout=0.05)
+                        seen.add(kind)
+                    except queue.Empty:
+                        pass
+            self.assertIn("connected", seen_a)
+            self.assertIn("connected", seen_b)
+            self.assertEqual(conn_a.transport_mode, "direct")
+            self.assertEqual(conn_b.transport_mode, "direct")
+
+            clip = Clip.from_wav(self.wav)
+            conn_a.send(self.mid, clip)
+            received_wav = None
+            ack_seen = False
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and (received_wav is None or not ack_seen):
+                try:
+                    _, kind, data = events_b.get(timeout=0.05)
+                    if kind == "received":
+                        received_wav = data[1].wav
+                except queue.Empty:
+                    pass
+                try:
+                    _, kind, _ = events_a.get(timeout=0.05)
+                    if kind == "ack":
+                        ack_seen = True
+                except queue.Empty:
+                    pass
+            self.assertEqual(received_wav, self.wav)
+            self.assertTrue(ack_seen)
+        finally:
+            conn_a.disconnect()
+            conn_b.disconnect()
+
+    def test_lan_discovery_routes_endpoints_through_relay_without_relay_ip(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_probe:
+            udp_probe.bind(("127.0.0.1", 0))
+            disc_port = udp_probe.getsockname()[1]
+        with socket.create_server(("0.0.0.0", 0)) as listener:
+            tcp_port = listener.getsockname()[1]
+            discovery = start_discovery_responder(tcp_port, bind_host="0.0.0.0", discovery_port=disc_port)
+            self.assertIsNotNone(discovery)
+            disc_stop, disc_sock, _ = discovery
+            observed = []
+            relay_stop = threading.Event()
+
+            def run_relay():
+                try:
+                    pair = accept_pair(listener, pairing_timeout=6, stop=relay_stop)
+                    serve_pair(*pair, observe=observed.append)
+                except InterruptedError:
+                    pass
+
+            relay_thread = threading.Thread(target=run_relay, daemon=True)
+            relay_thread.start()
+            events_a, events_b = queue.Queue(), queue.Queue()
+            # A and B enter dummy peer IPs (NOT M's IP); discovery should route both through M.
+            conn_a = EndpointConnection(("192.0.2.20", tcp_port), "A", self.key, events_a, discovery_port=disc_port)
+            conn_b = EndpointConnection(("192.0.2.10", tcp_port), "B", self.key, events_b, discovery_port=disc_port)
+            try:
+                found = discover_relay(tcp_port, peer_host="192.0.2.20", timeout=1.0, discovery_port=disc_port)
+                self.assertIsNotNone(found)
+                self.assertEqual(found[1], tcp_port)
+
+                conn_a.start()
+                conn_b.start()
+                seen_a, seen_b = set(), set()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and ("connected" not in seen_a or "connected" not in seen_b):
+                    for q, seen in ((events_a, seen_a), (events_b, seen_b)):
+                        try:
+                            _, kind, _ = q.get(timeout=0.05)
+                            seen.add(kind)
+                        except queue.Empty:
+                            pass
+                self.assertIn("connected", seen_a)
+                self.assertIn("connected", seen_b)
+                self.assertEqual(conn_a.transport_mode, "relay")
+                self.assertEqual(conn_b.transport_mode, "relay")
+
+                conn_a.send(self.mid, Clip.from_wav(self.wav))
+                ack_seen = False
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and not ack_seen:
+                    try:
+                        _, kind, _ = events_a.get(timeout=0.05)
+                        if kind == "ack":
+                            ack_seen = True
+                    except queue.Empty:
+                        pass
+                self.assertTrue(ack_seen)
+                self.assertGreaterEqual(len(observed), 2)
+            finally:
+                conn_a.disconnect()
+                conn_b.disconnect()
+                relay_stop.set()
+                disc_stop.set()
+                disc_sock.close()
+                relay_thread.join(3)
 
 
 if __name__=="__main__":

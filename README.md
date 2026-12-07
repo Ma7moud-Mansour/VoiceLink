@@ -20,10 +20,10 @@ Press **F11** for fullscreen, **Ctrl+1/2/3** to switch views, and **Ctrl+R**, **
 
 ## Run on three Windows laptops
 
-Use the current VoiceLink v3 build on all three laptops and connect them to the same LAN. Existing 32-byte endpoint key files work with the new build. On M, find its Wi-Fi IPv4 address with `ipconfig`. In **Relay monitor**, enter that address and select **Start relay**. To run M from the terminal, use the following command with its own address.
+Use the current VoiceLink v3 build on all three laptops and connect them to the same Wi-Fi/LAN. Existing 32-byte endpoint key files work with the new build. On M (optional for direct P2P, required for MITM demos), open **Relay monitor** and select **Start relay** — no IP entry is needed because M binds automatically (`0.0.0.0`) and advertises itself via LAN UDP discovery on the same Wi-Fi. To run M from the terminal:
 
 ```powershell
-.\.venv\Scripts\python relay.py --host 192.168.1.30 --port 4180
+.\.venv\Scripts\python relay.py --port 4180
 ```
 
 On A, choose **Connect endpoint → Create key…** or generate the key once from the terminal. Copy it directly to B via a trusted separate channel and keep it on the endpoints.
@@ -33,7 +33,7 @@ On A, choose **Connect endpoint → Create key…** or generate the key once fro
 .\.venv\Scripts\python voicelink.py
 ```
 
-On A and B, open **Connect endpoint**, choose the corresponding role, enter M's LAN address and port, and select the shared 32-byte key file. The endpoints create their own temporary RSA keys for this connection. Connect both within 30 seconds. Once each endpoint has authenticated the other's RSA public key, the studio shows **Awaiting verified record**. The first verified record changes it to **Peer authenticated**.
+On A and B, open **Connect endpoint** (the dialog displays each laptop's own Wi-Fi IP), choose the corresponding role (`A` or `B`), enter the **other peer's Wi-Fi IP** (A enters B's IP, B enters A's IP) and port, and select the shared 32-byte key file or hex key. If M is not running, A and B connect **directly peer-to-peer**. If M is running on the same Wi-Fi, A and B automatically route through M without entering M's IP. Connect both within 30 seconds. Once each endpoint has authenticated the other's RSA public key, the studio shows **Awaiting verified record**. The first verified record changes it to **Peer authenticated**.
 
 ### Live voice
 

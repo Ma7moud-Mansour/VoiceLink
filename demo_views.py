@@ -138,9 +138,9 @@ class RelayMonitor(QWidget):
         heading.addWidget(self.state)
         setup_box.addLayout(heading)
         line = QHBoxLayout()
-        self.host = QLineEdit("127.0.0.1")
+        self.host = QLineEdit("0.0.0.0")
         self.host.setAccessibleName("Relay bind address")
-        self.host.setPlaceholderText("Local IPv4 address")
+        self.host.setPlaceholderText("Auto (0.0.0.0 — same Wi-Fi)")
         host_form = QFormLayout()
         host_form.addRow("Bind address", self.host)
         line.addLayout(host_form, 2)
@@ -156,7 +156,10 @@ class RelayMonitor(QWidget):
         self.toggle.clicked.connect(self._toggle)
         line.addWidget(self.toggle)
         setup_box.addLayout(line)
-        self.feedback = label("For a three-device demo, bind to M’s LAN IPv4 address.", "hint", True)
+        self.feedback = label(
+            "No IP needed on M — click Start relay on the same Wi-Fi to intercept A ↔ B automatically.",
+            "hint", True,
+        )
         setup_box.addWidget(self.feedback)
         listen = QHBoxLayout()
         self.listener_status = label("Listen to live microphone audio shared by A.", "hint", True)
@@ -796,10 +799,7 @@ class RelayMonitor(QWidget):
     def start_relay(self):
         if self.process.state() != QProcess.ProcessState.NotRunning:
             return
-        host = self.host.text().strip()
-        if not host:
-            self._notify("Enter an address on this computer.", "error")
-            return
+        host = self.host.text().strip() or "0.0.0.0"
         self.buffer = b""
         self.stopping = False
         self.export.setEnabled(False)
@@ -825,7 +825,9 @@ class RelayMonitor(QWidget):
                 event = json.loads(line)
                 kind = event.pop("type")
                 if kind == "listening":
-                    self.bound_to = f"{event['host']}:{event['port']}"
+                    lan_ip = event.get("lan_ip") or event["host"]
+                    self.bound_to = f"{lan_ip}:{event['port']}"
+                    discovery_note = " · Wi-Fi auto-discovery active" if event.get("discovery_active") else ""
                     self.table.setRowCount(0)
                     self.journey_rows.clear()
                     self.voice_count = self.live_count = self.ack_count = self.total = 0
@@ -842,7 +844,7 @@ class RelayMonitor(QWidget):
                     variant(self.toggle, "variant", "danger")
                     self.toggle.setIcon(icon("stop", ROSE))
                     set_badge(self.state, "Listening", "good")
-                    self._notify(f"Listening on {self.bound_to} · waiting for A and B.")
+                    self._notify(f"Listening on {self.bound_to}{discovery_note} · waiting for A and B.")
                 elif kind == "paired":
                     self.mitm_mode = event.get("mitm_mode", "keyless")
                     self.mitm_decrypt_failed = False
