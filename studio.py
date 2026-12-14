@@ -32,7 +32,7 @@ OUTCOME = {
     "Sending": "warm", "Awaiting ACK": "warm", "Delivered": "good",
     "Verified": "good", "Rejected": "bad", "Unconfirmed": "warm",
 }
-LAYER_COLORS = dict(zip(LAYERS, (MINT, "#87d2ea", LILAC), strict=True))
+LAYER_COLORS = dict(zip(LAYERS, (MINT, "#818cf8", LILAC), strict=True))
 STAGE_PURPOSES = dict(zip(LAYERS, (
     "Encrypt the WAV or receipt", "Wrap the AES key", "Authenticate the header and envelope",
 ), strict=True))
@@ -258,15 +258,15 @@ class NoteDelegate(QStyledItemDelegate):
         bounds = QRectF(option.rect).adjusted(2, 2, -2, -3)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        painter.setBrush(QColor("#203838" if selected else "#172a33" if hover else "#13242d"))
-        painter.setPen(QPen(QColor("#477d74" if selected else "#2c424d"), 1))
-        painter.drawRoundedRect(bounds, 8, 8)
+        painter.setBrush(QColor("#1e1a3a" if selected else "#18182e" if hover else "#121222"))
+        painter.setPen(QPen(QColor("#818cf8" if selected else "#2a2b4a"), 1))
+        painter.drawRoundedRect(bounds, 10, 10)
 
         tone = {"good": MINT, "warm": AMBER, "bad": ROSE}[OUTCOME[note.status]]
         avatar = QRectF(bounds.left() + 11, bounds.center().y() - 17, 34, 34)
-        painter.setBrush(QColor("#292b42" if not note.outgoing else "#193831"))
+        painter.setBrush(QColor("#2c1847" if not note.outgoing else "#0f2b40"))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(avatar, 7, 7)
+        painter.drawRoundedRect(avatar, 9, 9)
         symbol = icon("shield" if note.clip is None else "wave", tone if note.clip is None else
                       MINT if note.outgoing else LILAC, 18)
         symbol.paint(painter, avatar.toRect().adjusted(8, 8, -8, -8))
@@ -276,8 +276,8 @@ class NoteDelegate(QStyledItemDelegate):
         painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
         status_width = painter.fontMetrics().horizontalAdvance(note.status) + 15
         status = QRectF(end - status_width, bounds.top() + 9, status_width, 21)
-        painter.setBrush(QColor("#243833" if OUTCOME[note.status] == "good" else
-                                "#3a2f25" if OUTCOME[note.status] == "warm" else "#3b2933"))
+        painter.setBrush(QColor("#0d273a" if OUTCOME[note.status] == "good" else
+                                "#33250c" if OUTCOME[note.status] == "warm" else "#381423"))
         painter.drawRoundedRect(status, 9, 9)
         painter.setPen(QColor(tone))
         painter.drawText(status, Qt.AlignmentFlag.AlignCenter, note.status)
@@ -451,7 +451,7 @@ class Journey(QWidget):
             name.setToolTip(STAGE_PURPOSES[layer])
             tint = LAYER_COLORS[layer]
             dot.setStyleSheet(f"color: {tint}; font-size: 12px;")
-            meter.setStyleSheet("QProgressBar { background: #2a3f49; border: 0; border-radius: 2px; } "
+            meter.setStyleSheet("QProgressBar { background: #22233d; border: 0; border-radius: 3px; } "
                                 f"QProgressBar::chunk {{ background: {tint}; border-radius: 2px; }}")
             meter.setVisible(layer in stats)
             if layer in stats:
@@ -489,19 +489,20 @@ class Studio(QWidget):
         body = QHBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(14)
-        left = QWidget()
-        left.setMinimumWidth(480)
-        left_stack = QVBoxLayout(left)
-        left_stack.setContentsMargins(0, 0, 0, 0)
-        left_stack.setSpacing(14)
-        left_stack.addWidget(self._composer())
-        left_stack.addWidget(self._conversation(), 1)
-        body.addWidget(left, 6)
         self.journey = Journey()
-        self.journey.setMinimumWidth(332)
+        self.journey.setMinimumWidth(340)
         self.journey.play_requested.connect(self.play_selected)
         self.journey.copy_requested.connect(self.copy_digest)
         body.addWidget(self.journey, 4)
+
+        right = QWidget()
+        right.setMinimumWidth(480)
+        right_stack = QVBoxLayout(right)
+        right_stack.setContentsMargins(0, 0, 0, 0)
+        right_stack.setSpacing(14)
+        right_stack.addWidget(self._conversation(), 1)
+        right_stack.addWidget(self._composer())
+        body.addWidget(right, 6)
         self._refresh_controls()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
