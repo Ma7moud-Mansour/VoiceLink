@@ -3,6 +3,7 @@ import base64
 import json
 import queue
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -18,11 +19,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from desktop_theme import (
     AMBER, LILAC, MINT, ROSE, ComboBox, Route, action, badge, icon, label, panel, set_badge, variant,
 )
-from endpoint import Clip, LiveOutput, Playback, read_key
+from endpoint import Capture, Clip, LiveOutput, Playback, read_key
 from evidence import write_csv
 from lab import export_rehearsal, open_passive_demo, run_rehearsal
 from listener import InvitedListener
 from relay import RelayFrame, normalize_wav_bytes
+from voice_cloner import SeedVCCloner, seed_vc_available
 from voice_protocol import LIVE_END, LIVE_START, OAEP, RSA_BITS, RSA_EXPONENT, make_wav
 
 
@@ -126,6 +128,11 @@ class RelayMonitor(QWidget):
         self.active_replace_name = ""
         self.active_modified_count = 0
         self.last_active_event = None
+        self.voice_cloner = SeedVCCloner()
+        self.clone_capture = None
+        self.clone_busy = False
+        self.cloned_clip = None
+        self._clone_temp_dir = None
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(14)
@@ -297,7 +304,7 @@ class RelayMonitor(QWidget):
         a_box.addWidget(self.active_mode)
 
         self.active_params = QStackedWidget()
-        self.active_params.setMaximumHeight(42)
+        self.active_params.setMaximumHeight(82)
         tamper_param = QWidget()
         tp_box = QVBoxLayout(tamper_param)
         tp_box.setContentsMargins(0, 0, 0, 0)
@@ -327,7 +334,10 @@ class RelayMonitor(QWidget):
         self.active_params.addWidget(splice_param)
 
         replace_param = QWidget()
-        rp_box = QHBoxLayout(replace_param)
+        rp_outer = QVBoxLayout(replace_param)
+        rp_outer.setContentsMargins(0, 0, 0, 0)
+        rp_outer.setSpacing(5)
+        rp_box = QHBoxLayout()
         rp_box.setContentsMargins(0, 0, 0, 0)
         rp_box.setSpacing(6)
         self.active_wav_label = label("No sender WAV chosen", "hint", True)
@@ -339,6 +349,23 @@ class RelayMonitor(QWidget):
         self.active_wav_button = action("Choose WAV…", "small", "folder")
         self.active_wav_button.clicked.connect(self._choose_replace_wav)
         rp_box.addWidget(self.active_wav_button)
+        rp_outer.addLayout(rp_box)
+
+        vc_box = QHBoxLayout()
+        vc_box.setContentsMargins(0, 0, 0, 0)
+        vc_box.setSpacing(6)
+        self.clone_record_button = action("Record & Clone (Seed-VC)", "secondary", "mic")
+        self.clone_record_button.setToolTip(
+            "Record M's voice on the mic and convert it into A's voice using Seed-VC (uses A's captured voice or chosen WAV as reference)."
+        )
+        self.clone_record_button.clicked.connect(self._toggle_clone_record)
+        vc_box.addWidget(self.clone_record_button, 1)
+        self.clone_preview_button = action("Preview", "small", "play")
+        self.clone_preview_button.setEnabled(False)
+        self.clone_preview_button.setToolTip("Play the cloned replacement audio before arming the attack.")
+        self.clone_preview_button.clicked.connect(self._preview_cloned_wav)
+        vc_box.addWidget(self.clone_preview_button)
+        rp_outer.addLayout(vc_box)
         self.active_params.addWidget(replace_param)
         a_box.addWidget(self.active_params)
 
@@ -609,8 +636,86 @@ class RelayMonitor(QWidget):
             clip = Clip.from_wav(norm_wav)
             self.active_replace_path = str(path)
             self.active_replace_name = Path(path).name
+            self.cloned_clip = clip
+            self.clone_preview_button.setEnabled(True)
             self.active_wav_label.setText(f"{self.active_replace_name} ({clip.seconds:.1f} s)")
         self._sync_active_config()
+
+    def _preview_cloned_wav(self):
+        if self.cloned_clip is not None:
+            self.mitm_playback.start(self.cloned_clip)
+
+    def _toggle_clone_record(self):
+        if self.clone_busy:
+            return
+        if self.clone_capture is None:
+            if not seed_vc_available():
+                self.active_detail_label.setText(
+                    "Seed-VC is not installed yet (.venv-vc and seed-vc/ required)."
+                )
+                return
+            if self.last_plain_clip is None and not self.active_replace_path:
+                self.active_detail_label.setText(
+                    "Need a reference voice of A first: have A send a note (with MITM active) or click Choose WAV…."
+                )
+                return
+            try:
+                self.clone_capture = Capture(None)
+            except RuntimeError as error:
+                self.active_detail_label.setText(f"Microphone error: {error}")
+                return
+            self.clone_record_button.setText("Stop & Clone (Seed-VC)")
+            variant(self.clone_record_button, "variant", "danger")
+            self.clone_record_button.setIcon(icon("stop", ROSE))
+            self.active_detail_label.setText("Recording M's voice… Speak the fake phrase, then click Stop & Clone.")
+            return
+
+        # Stop recording and launch Seed-VC conversion on a background thread.
+        try:
+            source_clip = self.clone_capture.end()
+        except (RuntimeError, ValueError) as error:
+            self.clone_capture = None
+            self._reset_clone_button()
+            self.active_detail_label.setText(f"Recording failed: {error}")
+            return
+        self.clone_capture = None
+        self.clone_busy = True
+        self.clone_record_button.setEnabled(False)
+        self.clone_record_button.setText("Cloning…")
+        variant(self.clone_record_button, "variant", "quiet")
+
+        if self._clone_temp_dir is None:
+            self._clone_temp_dir = Path(tempfile.mkdtemp(prefix="voicelink-vc-"))
+        source_path = self._clone_temp_dir / "m_source.wav"
+        target_path = self._clone_temp_dir / "a_reference.wav"
+        output_path = self._clone_temp_dir / "cloned_as_a.wav"
+        source_path.write_bytes(source_clip.wav)
+        if self.last_plain_clip is not None:
+            target_path.write_bytes(self.last_plain_clip.wav)
+        else:
+            ref_wav, _ = normalize_wav_bytes(Path(self.active_replace_path).read_bytes())
+            target_path.write_bytes(ref_wav)
+
+        def run_clone():
+            try:
+                out, secs, elapsed = self.voice_cloner.clone(
+                    source_path,
+                    target_path,
+                    output_path,
+                    on_status=lambda msg: self.listener_events.put(("vc", "status", msg)),
+                )
+                self.listener_events.put(("vc", "done", (out.read_bytes(), secs, elapsed)))
+            except Exception as error:
+                self.listener_events.put(("vc", "error", str(error)))
+
+        threading.Thread(target=run_clone, daemon=True).start()
+
+    def _reset_clone_button(self):
+        self.clone_busy = False
+        self.clone_record_button.setEnabled(True)
+        self.clone_record_button.setText("Record & Clone (Seed-VC)")
+        variant(self.clone_record_button, "variant", "secondary")
+        self.clone_record_button.setIcon(icon("mic", MINT))
 
     def _use_captured_wav(self):
         if self.last_plain_clip is None:
@@ -743,6 +848,25 @@ class RelayMonitor(QWidget):
                     self.listener_output = None
                 if kind == "finished":
                     self.listener_status.setText("Invite ready. Waiting for A’s shared audio.")
+            elif worker == "vc":
+                if kind == "status":
+                    self.active_detail_label.setText(value)
+                elif kind == "done":
+                    wav_bytes, secs, elapsed = value
+                    self._reset_clone_button()
+                    self.cloned_clip = Clip.from_wav(wav_bytes)
+                    self.clone_preview_button.setEnabled(True)
+                    self.active_replace_path = ""
+                    self.active_replace_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                    self.active_replace_name = "seed_vc_cloned.wav"
+                    self.active_wav_label.setText(f"Seed-VC cloned ({secs:.1f} s)")
+                    self.active_detail_label.setText(
+                        f"Seed-VC cloned M → A ({secs:.1f} s) in {elapsed:.1f} s! Click Preview or Arm active attack."
+                    )
+                    self._sync_active_config()
+                elif kind == "error":
+                    self._reset_clone_button()
+                    self.active_detail_label.setText(f"Seed-VC error: {value}")
             elif worker is self.mitm_live_output:
                 if kind in ("error", "finished"):
                     self.mitm_live_output = None
@@ -938,6 +1062,13 @@ class RelayMonitor(QWidget):
         self.listener_timer.stop()
         self._stop_listener_output()
         self._stop_mitm_audio()
+        if self.clone_capture is not None:
+            try:
+                self.clone_capture.end()
+            except Exception:
+                pass
+            self.clone_capture = None
+        self.voice_cloner.shutdown()
         if self.process.state() != QProcess.ProcessState.NotRunning:
             self.stopping = True
             self.process.kill()

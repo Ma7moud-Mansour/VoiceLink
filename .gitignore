@@ -1,5 +1,7 @@
 __pycache__/
 .venv/
+.venv-vc/
+seed-vc/
 *.key
 *.vli
 *.wav
