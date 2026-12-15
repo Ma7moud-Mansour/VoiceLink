@@ -133,13 +133,16 @@ class RelayMonitor(QWidget):
         self.clone_busy = False
         self.cloned_clip = None
         self._clone_temp_dir = None
-        body = QHBoxLayout(self)
+        body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(14)
+        body.setSpacing(12)
+
+        top_split = QHBoxLayout()
+        top_split.setSpacing(12)
 
         right_col = QVBoxLayout()
         right_col.setContentsMargins(0, 0, 0, 0)
-        right_col.setSpacing(12)
+        right_col.setSpacing(10)
         setup = panel()
         setup_box = section(setup)
         heading = QHBoxLayout()
@@ -181,15 +184,18 @@ class RelayMonitor(QWidget):
         setup_box.addLayout(listen)
         right_col.addWidget(setup)
 
-        numbers = QHBoxLayout()
-        self.voice_metric = metric(numbers, "NOTE FRAMES", "0")
-        self.live_metric = metric(numbers, "LIVE FRAMES", "0")
-        self.ack_metric = metric(numbers, "ACK FRAMES", "0")
-        self.bytes_metric = metric(numbers, "FRAMED BYTES", "0")
-        right_col.addLayout(numbers)
+        numbers_top = QHBoxLayout()
+        self.voice_metric = metric(numbers_top, "NOTE FRAMES", "0")
+        self.live_metric = metric(numbers_top, "LIVE FRAMES", "0")
+        right_col.addLayout(numbers_top)
+        numbers_bot = QHBoxLayout()
+        self.ack_metric = metric(numbers_bot, "ACK FRAMES", "0")
+        self.bytes_metric = metric(numbers_bot, "FRAMED BYTES", "0")
+        right_col.addLayout(numbers_bot)
+        right_col.addStretch(1)
 
         log = panel()
-        box = section(log)
+        box = section(log, (14, 10, 14, 10))
         bar = QHBoxLayout()
         bar.addWidget(label("Observed traffic", "heading"))
         bar.addStretch()
@@ -198,14 +204,12 @@ class RelayMonitor(QWidget):
         self.export.clicked.connect(self._export)
         bar.addWidget(self.export)
         box.addLayout(bar)
-        box.addWidget(label("M observes timing, frame headers and ciphertext without alerting A or B.",
-                            "muted", True))
         self.table = FrameTable()
+        self.table.setMinimumHeight(140)
         box.addWidget(self.table, 1)
-        right_col.addWidget(log, 1)
 
         mitm = panel("journeyPanel")
-        mitm.setMinimumWidth(400)
+        mitm.setMinimumWidth(420)
         mitm_box = section(mitm, (16, 13, 16, 13))
         mitm_box.setSpacing(8)
 
@@ -408,8 +412,10 @@ class RelayMonitor(QWidget):
         self.mitm_pages.addWidget(active_page)
 
         mitm_box.addWidget(self.mitm_pages, 1)
-        body.addWidget(mitm, 4)
-        body.addLayout(right_col, 6)
+        top_split.addLayout(right_col, 4)
+        top_split.addWidget(mitm, 6)
+        body.addLayout(top_split, 6)
+        body.addWidget(log, 4)
         self.listener_timer = QTimer(self)
         self.listener_timer.timeout.connect(self._poll_listener)
         self.listener_timer.start(60)
@@ -494,7 +500,7 @@ class RelayMonitor(QWidget):
         else:
             self.mitm_decrypt_button.setText("Decrypt")
             variant(self.mitm_decrypt_button, "variant", "primary")
-            self.mitm_decrypt_button.setIcon(icon("shield", "#070a14"))
+            self.mitm_decrypt_button.setIcon(icon("shield", "#ffffff"))
 
     def _toggle_mitm_listen(self):
         if self.mitm_listening:
@@ -775,7 +781,7 @@ class RelayMonitor(QWidget):
             set_badge(self.active_badge, "Disarmed", "neutral")
             self.active_arm_button.setText("Arm active attack")
             variant(self.active_arm_button, "variant", "primary")
-            self.active_arm_button.setIcon(icon("shield", "#070a14"))
+            self.active_arm_button.setIcon(icon("shield", "#ffffff"))
 
     def _sync_active_config(self, *_unused):
         if self.process.state() != QProcess.ProcessState.Running:
@@ -1041,7 +1047,7 @@ class RelayMonitor(QWidget):
         self.port.setEnabled(True)
         self.toggle.setEnabled(True)
         self.toggle.setText("Start relay")
-        self.toggle.setIcon(icon("link", "#070a14"))
+        self.toggle.setIcon(icon("link", "#ffffff"))
         variant(self.toggle, "variant", "primary")
         set_badge(self.state, state, "bad" if kind == "error" else "neutral")
         self._notify(message, kind)

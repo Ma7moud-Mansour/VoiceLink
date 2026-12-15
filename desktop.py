@@ -48,21 +48,14 @@ class VoiceLinkWindow(QMainWindow):
 
         main = QWidget()
         canvas = QVBoxLayout(main)
-        canvas.setContentsMargins(20, 12, 20, 14)
+        canvas.setContentsMargins(20, 12, 20, 8)
         canvas.setSpacing(10)
-        banner = QHBoxLayout()
-        banner.setSpacing(12)
-        self.title = label("", "heading")
-        self.subtitle = label("", "muted", True)
-        banner.addWidget(self.title)
-        banner.addWidget(self.subtitle, 1)
-        canvas.addLayout(banner)
         self.pages = QStackedWidget()
         for page in (self.studio, self.relay, self.lab, self.wifi):
             self.pages.addWidget(page)
         canvas.addWidget(self.pages, 1)
         shell.addWidget(main, 1)
-        shell.addWidget(self._statusbar())
+        shell.addWidget(self._bottom_dock())
         self.setCentralWidget(root)
         self._studio_status("Offline", "neutral", "A")
         self.show_page(0)
@@ -75,39 +68,24 @@ class VoiceLinkWindow(QMainWindow):
     def _topbar(self):
         bar = QWidget()
         bar.setObjectName("topbar")
-        bar.setFixedHeight(64)
+        bar.setFixedHeight(56)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(18, 8, 18, 8)
-        layout.setSpacing(14)
+        layout.setContentsMargins(20, 6, 20, 6)
+        layout.setSpacing(12)
 
-        identity = QHBoxLayout()
-        identity.setSpacing(9)
         mark = QLabel()
-        mark.setPixmap(icon("brand", size=34).pixmap(34, 34))
-        identity.addWidget(mark)
-        names = QVBoxLayout()
-        names.setSpacing(0)
-        names.addWidget(label("VoiceLink", "brand"))
-        names.addWidget(label("Encrypted voice", "hint"))
-        identity.addLayout(names)
-        layout.addLayout(identity)
+        mark.setPixmap(icon("brand", size=28).pixmap(28, 28))
+        layout.addWidget(mark)
+        self.title = label("", "heading")
+        self.subtitle = label("", "hint")
+        layout.addWidget(self.title)
+        layout.addWidget(label("—", "hint"))
+        layout.addWidget(self.subtitle, 1)
 
-        layout.addStretch(1)
-        capsule = panel("navCapsule")
-        nav_row = QHBoxLayout(capsule)
-        nav_row.setContentsMargins(5, 4, 5, 4)
-        nav_row.setSpacing(4)
-        self.nav = QButtonGroup(self)
-        for i, (name, _, symbol) in enumerate(PAGES):
-            button = action(name, "nav", symbol)
-            button.setCheckable(True)
-            button.setToolTip(f"{name} (Ctrl+{i + 1})")
-            self.nav.addButton(button, i)
-            nav_row.addWidget(button)
-        self.nav.idClicked.connect(self.show_page)
-        layout.addWidget(capsule)
-        layout.addStretch(1)
-
+        self.identity = label("Endpoint A", "subheading")
+        self.address = label("127.0.0.1:4180", "mono")
+        layout.addWidget(self.identity)
+        layout.addWidget(self.address)
         self.status = badge("Offline")
         layout.addWidget(self.status, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.connection = action("Connect endpoint", "primary", "link")
@@ -119,21 +97,27 @@ class VoiceLinkWindow(QMainWindow):
         layout.addWidget(screen)
         return bar
 
-    def _statusbar(self):
-        dock = QWidget()
-        dock.setObjectName("statusbar")
-        dock.setFixedHeight(34)
-        row = QHBoxLayout(dock)
-        row.setContentsMargins(18, 4, 18, 4)
-        row.setSpacing(10)
-        self.identity = label("Endpoint A", "subheading")
-        self.address = label("127.0.0.1:4180", "mono")
-        row.addWidget(self.identity)
-        row.addWidget(label("·", "hint"))
-        row.addWidget(self.address)
-        row.addStretch(1)
-        row.addWidget(label("Ctrl+1–4 switch views  ·  Ctrl+R record  ·  F11 fullscreen", "hint"))
-        return dock
+    def _bottom_dock(self):
+        wrap = QWidget()
+        wrap.setObjectName("dockWrap")
+        outer = QHBoxLayout(wrap)
+        outer.setContentsMargins(16, 4, 16, 12)
+        outer.addStretch(1)
+        capsule = panel("dockCapsule")
+        row = QHBoxLayout(capsule)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(6)
+        self.nav = QButtonGroup(self)
+        for i, (name, _, symbol) in enumerate(PAGES):
+            button = action(name, "nav", symbol)
+            button.setCheckable(True)
+            button.setToolTip(f"{name} (Ctrl+{i + 1})")
+            self.nav.addButton(button, i)
+            row.addWidget(button)
+        self.nav.idClicked.connect(self.show_page)
+        outer.addWidget(capsule)
+        outer.addStretch(1)
+        return wrap
 
     def show_page(self, index):
         self.nav.button(index).setChecked(True)
@@ -154,7 +138,7 @@ class VoiceLinkWindow(QMainWindow):
         active = self.studio.connection is not None
         self.connection.setText("Disconnect" if active else "Connect endpoint")
         variant(self.connection, "variant", "quiet" if active else "primary")
-        self.connection.setIcon(icon("link", MUTED if active else "#070a14"))
+        self.connection.setIcon(icon("link", MUTED if active else "#ffffff"))
 
     def _load_sample(self):
         if self.studio.load_clip(Clip.from_wav(synthetic_wav("A")), "Synthetic rehearsal sample"):
@@ -182,15 +166,15 @@ def make_app():
     app = QApplication(sys.argv[:1])
     app.setApplicationName("VoiceLink")
     app.setStyle("Fusion")
-    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     app.setFont(QFont("Segoe UI", 10))
     palette = QPalette()
     roles = QPalette.ColorRole
     for role, tint in {
-        roles.Window: BG, roles.Base: "#0a0a13", roles.AlternateBase: "#16162a",
-        roles.Button: "#1a1b2e", roles.Text: INK, roles.WindowText: INK,
-        roles.ButtonText: INK, roles.PlaceholderText: MUTED, roles.Highlight: "#4f46e5",
-        roles.HighlightedText: "#f8fafc", roles.Link: MINT,
+        roles.Window: BG, roles.Base: "#ffffff", roles.AlternateBase: "#f8fafc",
+        roles.Button: "#ffffff", roles.Text: INK, roles.WindowText: INK,
+        roles.ButtonText: INK, roles.PlaceholderText: MUTED, roles.Highlight: "#2563eb",
+        roles.HighlightedText: "#ffffff", roles.Link: MINT,
     }.items():
         palette.setColor(role, QColor(tint))
     app.setPalette(palette)
